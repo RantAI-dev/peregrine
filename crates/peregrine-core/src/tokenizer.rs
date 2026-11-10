@@ -205,6 +205,11 @@ pub struct Tokenizer {
     /// `tokenizer.ggml.add_bos_token`: whether a prompt starts with `bos`. Llama 3
     /// says yes and its template writes the token itself; SmolLM and Qwen say no.
     pub add_bos: bool,
+    /// `tokenizer.ggml.add_eos_token`: whether a *plain* encoding ends with `eos`, as
+    /// llama.cpp's `llama_tokenize(add_special = true)` does. The embedding path uses it
+    /// ([`Tokenizer::encode_embedding`]); chat prompts do not, because the template decides
+    /// what the turn ends with.
+    pub add_eos: bool,
     pub pre: PreType,
     pub n_vocab: usize,
     algo: TokenizerAlgo,
@@ -303,6 +308,9 @@ impl Tokenizer {
                 add_bos: g
                     .bool("tokenizer.ggml.add_bos_token")
                     .unwrap_or(pre == PreType::Llama3),
+                // llama.cpp's BPE default is `add_eos = false` (`llama-vocab.cpp`); a file
+                // that wants the EOS appended to a plain encoding says so in the metadata.
+                add_eos: g.bool("tokenizer.ggml.add_eos_token").unwrap_or(false),
                 pre,
                 n_vocab,
                 algo: TokenizerAlgo::Bpe(BpeData {
@@ -341,6 +349,8 @@ impl Tokenizer {
             let bos = g.u32("tokenizer.ggml.bos_token_id").unwrap_or(1);
             let eos = g.u32("tokenizer.ggml.eos_token_id").unwrap_or(2);
             let add_bos = g.bool("tokenizer.ggml.add_bos_token").unwrap_or(true);
+            // SentencePiece files default to no appended EOS, as llama.cpp's SPM branch does.
+            let add_eos = g.bool("tokenizer.ggml.add_eos_token").unwrap_or(false);
             let add_space_prefix = g.bool("tokenizer.ggml.add_space_prefix").unwrap_or(true);
             let remove_extra_whitespaces = g
                 .bool("tokenizer.ggml.remove_extra_whitespaces")
@@ -394,6 +404,7 @@ impl Tokenizer {
                 bos,
                 eos,
                 add_bos,
+                add_eos,
                 pre,
                 n_vocab,
                 algo: TokenizerAlgo::Spm(SpmData {
@@ -469,6 +480,7 @@ impl Tokenizer {
             bos,
             eos,
             add_bos: true,
+            add_eos: false,
             pre: PreType::Default,
             n_vocab,
             algo: TokenizerAlgo::Spm(SpmData {
@@ -500,6 +512,22 @@ impl Tokenizer {
         let mut toks = self.encode(text);
         if self.add_bos && toks.first().copied() != Some(self.bos) {
             toks.insert(0, self.bos);
+        }
+        toks
+    }
+
+    /// Encode an embedding input exactly as llama.cpp tokenizes one
+    /// (`llama_tokenize(vocab, text, add_special = true, parse_special = true)`, which is what
+    /// llama-server's embedding route calls).
+    ///
+    /// That is [`Tokenizer::encode_prompt`] (BOS when `tokenizer.ggml.add_bos_token` is set)
+    /// followed by EOS when `tokenizer.ggml.add_eos_token` is set. Qwen3-Embedding pools the
+    /// last token, so whether that last token is the text's last token or its EOS is the
+    /// difference between two different vectors; this is where the file's flag decides it.
+    pub fn encode_embedding(&self, text: &str) -> Vec<u32> {
+        let mut toks = self.encode_prompt(text);
+        if self.add_eos {
+            toks.push(self.eos);
         }
         toks
     }
@@ -1609,6 +1637,27 @@ abc", 3
     }
 
     #[test]
+    fn encode_embedding_appends_eos_only_when_the_file_says_so() {
+        let pieces = vec![
+            "<unk>".to_string(),
+            "<s>".to_string(),
+            "</s>".to_string(),
+            "a".to_string(),
+        ];
+        let scores = vec![0.0, 0.0, 0.0, 1.0];
+        let token_types = vec![2, 3, 3, 1];
+        let mut tk = Tokenizer::from_spm_parts(pieces, scores, token_types, 1, 2, 0, false);
+        // llama.cpp's SPM/BPE default is no appended EOS.
+        assert!(!tk.add_eos);
+        assert_eq!(tk.encode_embedding("a"), vec![1, 3]);
+        // `tokenizer.ggml.add_eos_token = true` appends it, and the last row of the
+        // embedding is then the EOS row (what Qwen3-Embedding pools).
+        tk.add_eos = true;
+        assert_eq!(tk.encode_embedding("a"), vec![1, 3, 2]);
+        assert_eq!(tk.encode_prompt("a"), vec![1, 3]);
+    }
+
+    #[test]
     fn pretype_dbrx_matches_llama3_split() {
         assert_eq!(PreType::from_name("dbrx"), Some(PreType::Dbrx));
         assert_eq!(PreType::Dbrx.name(), "dbrx");
@@ -1644,6 +1693,7 @@ abc", 3
             bos: 1,
             eos: 1,
             add_bos: false,
+            add_eos: false,
             pre,
             n_vocab: 258,
             algo: TokenizerAlgo::Bpe(BpeData {
