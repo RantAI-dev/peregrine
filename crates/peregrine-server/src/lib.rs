@@ -402,14 +402,35 @@ pub async fn run(a: Args) {
         }
     }
     tracing::info!("listening on http://{addr}");
-    let server = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(a.state_file.clone(), a.log_file.clone()));
-    // A drain must end: a client that holds a stream open cannot keep the process from exiting.
-    if tokio::time::timeout(std::time::Duration::from_secs(30), server)
-        .await
-        .is_err()
-    {
-        eprintln!("peregrine: shutdown took longer than 30 s; exiting with requests still open");
+    // The drain timeout bounds the *shutdown*, not the server's lifetime: this used to wrap the
+    // whole serving future, which made every server exit 30 s after it started (fixed here; the
+    // bug shipped in v0.1.1). The signal future tells the select when a drain begins.
+    let (draining_tx, draining_rx) = tokio::sync::oneshot::channel::<()>();
+    let state_file = a.state_file.clone();
+    let log_file = a.log_file.clone();
+    let signal = async move {
+        shutdown_signal(state_file, log_file).await;
+        let _ = draining_tx.send(());
+    };
+    let server = axum::serve(listener, router).with_graceful_shutdown(signal);
+    let mut server = Box::pin(std::future::IntoFuture::into_future(server));
+    tokio::select! {
+        served = &mut server => {
+            if let Err(e) = served {
+                tracing::error!("serve: {e}");
+            }
+        }
+        _ = draining_rx => {
+            // A drain must end: a client that holds a stream open cannot keep the process from exiting.
+            if tokio::time::timeout(std::time::Duration::from_secs(30), &mut server)
+                .await
+                .is_err()
+            {
+                eprintln!(
+                    "peregrine: shutdown took longer than 30 s; exiting with requests still open"
+                );
+            }
+        }
     }
     if let Some(path) = &a.state_file {
         lifecycle::remove_if_ours(path, std::process::id());
@@ -1587,13 +1608,13 @@ fn parse_embedding_request(b: &Value, width: usize) -> Result<EmbedSpec, String>
             Some(d as usize)
         }
     };
-    let base64 = match b.get("encoding_format").and_then(|v| v.as_str()) {
-        None => false,
-        Some("float") => false,
-        Some("base64") => true,
+    let base64 = match b.get("encoding_format") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) if s == "float" => false,
+        Some(Value::String(s)) if s == "base64" => true,
         Some(other) => {
             return Err(format!(
-                "encoding_format {other:?} is not supported: use \"float\" or \"base64\""
+                "encoding_format {other} is not supported: use \"float\" or \"base64\""
             ))
         }
     };
@@ -2307,10 +2328,9 @@ mod tests {
                 .base64
         );
         assert!(
-            parse_embedding_request(&json!({"input": "a", "encoding_format": "float"}), 8)
+            !parse_embedding_request(&json!({"input": "a", "encoding_format": "float"}), 8)
                 .unwrap()
                 .base64
-                == false
         );
         assert!(
             parse_embedding_request(&json!({"input": "a", "encoding_format": "base64"}), 8)
@@ -2319,6 +2339,10 @@ mod tests {
         );
         assert!(
             parse_embedding_request(&json!({"input": "a", "encoding_format": "int8"}), 8).is_err()
+        );
+        assert!(
+            parse_embedding_request(&json!({"input": "a", "encoding_format": 1}), 8).is_err(),
+            "a non-string format is refused, not read as float"
         );
         // The truncation opt-in is a boolean.
         assert!(

@@ -282,3 +282,92 @@ fn pooling_defaults_come_from_the_file_and_cls_is_refused() {
         .unwrap_err();
     assert!(err.1.contains("cls"), "{err:?}");
 }
+
+/// Qwen3-Embedding 0.6B, the S4.1 real-file check, when the file is on this machine.
+///
+/// The file is looked up where the real-model goldens look (`models/`, `~/models/`) and in the
+/// `peregrine` model cache, which is where `peregrine embed -m hf:...` puts it. `cargo test
+/// --release -- --ignored` runs it; CI has no model files, so it is skipped by default.
+///
+/// What is pinned: the file's own pooling type and EOS flag, the `Last` vector against the
+/// exact reference forward, and batch invariance on a real 28-layer model.
+#[test]
+#[ignore = "needs Qwen3-Embedding-0.6B-Q8_0.gguf in models/, ~/models/ or the peregrine cache"]
+fn qwen3_embedding_real_file_matches_the_reference_and_is_batch_invariant() {
+    const FILE: &str = "Qwen3-Embedding-0.6B-Q8_0.gguf";
+    let mut candidates = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models")
+        .join(FILE)];
+    if let Ok(h) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&h).join("models").join(FILE));
+        candidates.push(
+            PathBuf::from(&h)
+                .join(".cache/peregrine/models/Qwen/Qwen3-Embedding-0.6B-GGUF")
+                .join(FILE),
+        );
+    }
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        eprintln!("{FILE} is not on this machine; skipped");
+        return;
+    };
+    let model = load(&path);
+    assert_eq!(model.pooling().unwrap(), Some(Pooling::Last));
+    assert_eq!(model.embedding_width(), 1024);
+    // Qwen3-Embedding pools the appended EOS token, so a plain encoding must end with it.
+    assert!(model.tk.add_eos, "tokenizer.ggml.add_eos_token is set");
+    let tokens = model.tk.encode_embedding("What is the capital of France?");
+    assert_eq!(tokens.last(), Some(&model.tk.eos));
+
+    let text = tokens;
+    let want = reference(&model, &text, Pooling::Last, 12);
+    let mut want = want;
+    embed::finish(&mut want, None).unwrap();
+    let alone = embed_batch(
+        &model,
+        std::slice::from_ref(&text),
+        Pooling::Last,
+        12,
+        512,
+        512,
+        None,
+    );
+    let mut got = alone.vectors[0].clone();
+    embed::finish(&mut got, None).unwrap();
+    assert_eq!(bits(&got), bits(&want), "the vector is the reference's");
+    assert!((norm(&got) - 1.0).abs() < 1e-5);
+
+    // Two more texts of different lengths; every vector the same as it is alone.
+    let other: Vec<Vec<u32>> = ["The quick brown fox jumps over the lazy dog.", "Paris."]
+        .iter()
+        .map(|t| model.tk.encode_embedding(t))
+        .collect();
+    let mut texts = vec![text.clone()];
+    texts.extend(other.iter().cloned());
+    let batch = embed_batch(&model, &texts, Pooling::Last, 12, 256, 512, None);
+    let mut b0 = batch.vectors[0].clone();
+    embed::finish(&mut b0, None).unwrap();
+    assert_eq!(bits(&b0), bits(&got), "bit-identical in a batch of three");
+    for (i, t) in other.iter().enumerate() {
+        let one = embed_batch(
+            &model,
+            std::slice::from_ref(t),
+            Pooling::Last,
+            4,
+            256,
+            512,
+            None,
+        );
+        let mut a = one.vectors[0].clone();
+        let mut b = batch.vectors[i + 1].clone();
+        embed::finish(&mut a, None).unwrap();
+        embed::finish(&mut b, None).unwrap();
+        assert_eq!(bits(&a), bits(&b), "text {i} is batch-invariant");
+    }
+}
+
+fn norm(v: &[f32]) -> f64 {
+    v.iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        .sqrt()
+}

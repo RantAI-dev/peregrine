@@ -84,6 +84,7 @@ pub fn write_rope_dense(dir: &Path, rope: Rope, seed: u64) -> PathBuf {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_dense_impl(
     dir: &Path,
     arch: &str,

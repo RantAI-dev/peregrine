@@ -16,6 +16,12 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+/// The most slots one `embed` call keeps busy (a batch bigger than this is admitted in waves).
+const MAX_EMBED_SLOTS: usize = 64;
+
+/// KV-cache memory the batches may hold at once (each slot owns a cache for the whole context).
+const KV_BUDGET_BYTES: usize = 1 << 30;
+
 /// Arguments for `peregrine embed`.
 #[derive(Args, Debug, Clone)]
 pub struct EmbedArgs {
@@ -118,8 +124,15 @@ pub fn run(args: &EmbedArgs) -> Result<(), String> {
     }
 
     // All texts are slots at once when they fit: the engine batches whatever it has room for
-    // and admits the rest as earlier ones finish.
-    let slots = tokens.len().min(64).max(1);
+    // and admits the rest as earlier ones finish. The batch is capped by a KV-cache budget as
+    // well as a slot count: each slot holds its own cache for the whole context, and an
+    // embedding batch is a memory trade-off, not a latency one.
+    let per_slot = model.new_cache(KvPrec::F16, 1).bytes_per_position() as usize * max_ctx;
+    let slots = tokens
+        .len()
+        .clamp(1, MAX_EMBED_SLOTS)
+        .min(KV_BUDGET_BYTES / per_slot.max(1))
+        .max(1);
     let mut engine = Engine::new(model.clone(), threads, max_ctx, slots, KvPrec::F16, 0);
     let mut by_slot: HashMap<u64, usize> = HashMap::new();
     let mut next = 0usize;
@@ -145,10 +158,8 @@ pub fn run(args: &EmbedArgs) -> Result<(), String> {
             let Some(i) = by_slot.remove(&em.slot) else {
                 continue;
             };
-            if let Some(finish) = em.finish {
-                if let peregrine_core::serve::Finish::Error(e) = finish {
-                    return Err(e);
-                }
+            if let Some(peregrine_core::serve::Finish::Error(e)) = em.finish {
+                return Err(e);
             }
             let Some(mut v) = em.embedding else {
                 return Err("the engine returned no embedding".into());
@@ -205,22 +216,4 @@ fn read_texts(args: &EmbedArgs) -> Result<Vec<String>, String> {
         .read_to_string(&mut s)
         .map_err(|e| format!("cannot read stdin: {e}"))?;
     Ok(s.lines().map(str::to_string).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dimensions_are_bounded_by_the_model_width() {
-        // The CLI refuses the same values the endpoint does; the check lives here so it is
-        // tested without a model file.
-        fn ok(d: usize, width: usize) -> bool {
-            d > 0 && d <= width
-        }
-        assert!(ok(1, 8));
-        assert!(ok(8, 8));
-        assert!(!ok(0, 8));
-        assert!(!ok(9, 8));
-    }
 }

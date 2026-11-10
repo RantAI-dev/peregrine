@@ -147,19 +147,14 @@ type AskedDrafter = Option<(Box<dyn crate::draft::Drafter>, usize)>;
 ///
 /// The enum is the design's `Want` (`docs/design/s4-embeddings-decisions.md` §2.1); the
 /// decision variants (`Choice`, `Labels`) arrive with S4.3 and the classifier heads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Want {
     /// Sample and stream tokens (today's request).
+    #[default]
     Tokens,
     /// Pool the text's final hidden states into one vector and finish when its last prompt
     /// row is computed.
     Pooled(Pooling),
-}
-
-impl Default for Want {
-    fn default() -> Self {
-        Want::Tokens
-    }
 }
 
 impl Want {

@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Embeddings on causal models (S4.1)**: `POST /v1/embeddings` and `peregrine embed`.
+  A model file that declares `<arch>.pooling_type` — Qwen3-Embedding and the other decoder-based
+  embedders — takes the OpenAI request shapes (a string, an array of strings, token ids, or arrays
+  of token ids), `dimensions` (Matryoshka truncation before L2 normalisation) and `encoding_format`
+  `float` or `base64`. Every text of one request is a slot in the same engine, prefilled beside
+  chat requests and never decoded; vectors come back in input order and are bit-identical alone or
+  in any batch. The pooling type (`last` or `mean`) and the appended EOS token are read from the
+  file as llama.cpp reads them. `peregrine embed` prints one line of floats per text (or `--json`),
+  reads stdin lines, and `peregrine inspect` reports the file's pooling type.
+- `peregrine support` lists embeddings in the support table.
+
+### Fixed
+- **A server no longer stops 30 seconds after it starts.** v0.1.1 wrapped the whole serving future
+  in the drain timeout, so `peregrine serve` (foreground or background) shut down 30 s after it
+  listened, with or without traffic. The timeout now starts only when a shutdown signal arrives, and
+  still bounds the drain to 30 s.
+
 ## [0.1.2] - 2026-11-10
 
 ### Fixed

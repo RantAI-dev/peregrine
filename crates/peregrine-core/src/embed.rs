@@ -100,9 +100,11 @@ pub fn pool_rows(rows: &[f32], dim: usize, pooling: Pooling, out: &mut Vec<f32>)
 
 /// Truncate to `dimensions` (Matryoshka), then L2-normalise — in that order, as the design says.
 ///
-/// The norm accumulates in `f64` and each component is scaled in `f64` before one rounding to
-/// `f32`, matching llama.cpp's `common_embd_normalize` (`case 2`). A zero vector stays zero.
-/// `dimensions` larger than the vector is refused rather than padded.
+/// The norm accumulates the squares in `f64`, takes the square root in `f64`, then scales each
+/// component by a single `f32` factor, matching llama.cpp's `common_embd_normalize` (`case 2`):
+/// the same sum, the same rounding, so the two engines' vectors are comparable bit for bit after
+/// a shared forward. A zero vector stays zero. `dimensions` larger than the vector is refused
+/// rather than padded.
 pub fn finish(v: &mut Vec<f32>, dimensions: Option<usize>) -> Result<(), String> {
     if let Some(d) = dimensions {
         if d == 0 {
@@ -117,11 +119,14 @@ pub fn finish(v: &mut Vec<f32>, dimensions: Option<usize>) -> Result<(), String>
         v.truncate(d);
     }
     let sum: f64 = v.iter().map(|&x| x as f64 * x as f64).sum();
-    if sum > 0.0 {
-        let scale = 1.0 / sum.sqrt();
-        for x in v.iter_mut() {
-            *x = (*x as f64 * scale) as f32;
-        }
+    // llama.cpp: `const float norm = sum > 0.0 ? 1.0 / sum : 0.0f;` after `sum = sqrt(sum)`.
+    let norm = if sum > 0.0 {
+        (1.0 / sum.sqrt()) as f32
+    } else {
+        0.0
+    };
+    for x in v.iter_mut() {
+        *x *= norm;
     }
     Ok(())
 }

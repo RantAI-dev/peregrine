@@ -87,7 +87,7 @@ pub fn inspect(path: &std::path::Path) -> Result<String, String> {
             _ => "unknown",
         };
         let use_for = match v {
-            1 | 2 | 3 => " (embedding model)",
+            1..=3 => " (embedding model)",
             4 => " (reranker/classifier)",
             _ => "",
         };
