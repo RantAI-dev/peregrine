@@ -348,7 +348,8 @@ pub(crate) fn write_hidden(
 
 /// Copy the residual stream after layer `li` into the tap buffer, when the caller asked for
 /// that layer (what a DSpark drafter conditions on).
-pub(crate) fn copy_tap(st: &mut State, cfg: &Config, li: usize, nb: usize) {    if let Some(t) = st.tap_layers.iter().position(|&x| x == li) {
+pub(crate) fn copy_tap(st: &mut State, cfg: &Config, li: usize, nb: usize) {
+    if let Some(t) = st.tap_layers.iter().position(|&x| x == li) {
         let (d, nt) = (cfg.d_model, st.tap_layers.len());
         for b in 0..nb {
             let dst = (b * nt + t) * d;

@@ -120,14 +120,7 @@ pub fn run(args: &EmbedArgs) -> Result<(), String> {
     // All texts are slots at once when they fit: the engine batches whatever it has room for
     // and admits the rest as earlier ones finish.
     let slots = tokens.len().min(64).max(1);
-    let mut engine = Engine::new(
-        model.clone(),
-        threads,
-        max_ctx,
-        slots,
-        KvPrec::F16,
-        0,
-    );
+    let mut engine = Engine::new(model.clone(), threads, max_ctx, slots, KvPrec::F16, 0);
     let mut by_slot: HashMap<u64, usize> = HashMap::new();
     let mut next = 0usize;
     let mut done: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
@@ -178,9 +171,7 @@ pub fn run(args: &EmbedArgs) -> Result<(), String> {
         let data: Vec<serde_json::Value> = vectors
             .iter()
             .enumerate()
-            .map(|(i, v)| {
-                serde_json::json!({"object": "embedding", "index": i, "embedding": v})
-            })
+            .map(|(i, v)| serde_json::json!({"object": "embedding", "index": i, "embedding": v}))
             .collect();
         let prompt_tokens: usize = tokens.iter().map(Vec::len).sum();
         let out = serde_json::json!({

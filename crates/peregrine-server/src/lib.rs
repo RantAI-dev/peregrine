@@ -37,9 +37,9 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+use peregrine_core::embed::Pooling;
 use peregrine_core::model::Model;
 use peregrine_core::sample::Penalties;
-use peregrine_core::embed::Pooling;
 use peregrine_core::serve::{Emission, Engine, Finish, SlotCfg, SlotId, Want};
 use peregrine_core::template::Template;
 use serde_json::{json, Value};
@@ -1053,7 +1053,6 @@ fn engine_thread(
             };
             match admitted {
                 Ok(id) => {
-                    eprintln!("ENG admit {id}");
                     routes.insert(id, j.out);
                 }
                 Err((_, why)) => {
@@ -1079,11 +1078,8 @@ fn engine_thread(
             }
             continue;
         }
-        let st=std::time::Instant::now();
         let t_step = profiled.then(Instant::now);
         let emitted = engine.step();
-        let ms=st.elapsed().as_secs_f64()*1e3;
-        if ms > 200.0 { eprintln!("ENG slow step {ms:.1} ms active={}", engine.active()); }
         if let Some(t) = t_step {
             prof_wall += t.elapsed();
             prof_steps += 1;
@@ -1648,8 +1644,7 @@ fn fit_tokens(
 
 /// Base64 of the vector's little-endian f32 bytes (OpenAI's `encoding_format: "base64"`).
 fn base64_f32(v: &[f32]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -1690,7 +1685,6 @@ async fn embeddings(State(app): State<Arc<App>>, OpenAiJson(body): OpenAiJson) -
         Ok(s) => s,
         Err(e) => return bad(e),
     };
-    eprintln!("EMB start inputs={}", spec.inputs.len());
     // Tokenize before reserving a place: an over-length text is the caller's error, and it
     // must not hold the engine.
     let mut texts: Vec<Vec<u32>> = Vec::with_capacity(spec.inputs.len());
@@ -1711,18 +1705,10 @@ async fn embeddings(State(app): State<Arc<App>>, OpenAiJson(body): OpenAiJson) -
         )
             .into_response();
     }
-    struct Trace(&'static str);
-    impl Drop for Trace {
-        fn drop(&mut self) {
-            eprintln!("EMB drop {}", self.0);
-        }
-    }
-    let _trace = Trace("handler");
     let _busy = BusyGuard(app.clone());
     app.requests.fetch_add(1, Ordering::SeqCst);
     let mut rxs = Vec::with_capacity(texts.len());
-    let total = texts.len();
-    for (ti, tokens) in texts.into_iter().enumerate() {
+    for tokens in texts {
         let (etx, erx) = tokio::sync::mpsc::unbounded_channel::<Emission>();
         if app
             .jobs
@@ -1741,21 +1727,18 @@ async fn embeddings(State(app): State<Arc<App>>, OpenAiJson(body): OpenAiJson) -
             )
                 .into_response();
         }
-        eprintln!("EMB queued {ti}/{total}");
         rxs.push(erx);
     }
     let mut vectors = Vec::with_capacity(rxs.len());
     let mut prompt_tokens = 0u64;
-    for (ri, mut rx) in rxs.into_iter().enumerate() {
+    for mut rx in rxs {
         let Some(em) = rx.recv().await else {
-            eprintln!("EMB recv none {ri}");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": {"message": "the engine ended without a result", "type": "server_error", "code": 500}})),
             )
                 .into_response();
         };
-        eprintln!("EMB got {ri}");
         if let Some(Finish::Error(e)) = &em.finish {
             return bad(e.clone());
         }
@@ -2287,10 +2270,7 @@ mod tests {
         );
 
         let ids = parse_embedding_request(&json!({"input": [11, 12, 13]}), 8).unwrap();
-        assert_eq!(
-            ids.inputs,
-            vec![EmbedInput::Tokens(vec![11, 12, 13])]
-        );
+        assert_eq!(ids.inputs, vec![EmbedInput::Tokens(vec![11, 12, 13])]);
 
         let arrays = parse_embedding_request(&json!({"input": [[11], [12, 13]]}), 8).unwrap();
         assert_eq!(
@@ -2321,7 +2301,11 @@ mod tests {
         assert!(parse_embedding_request(&json!({"input": "a", "dimensions": 9}), 8).is_err());
         assert!(parse_embedding_request(&json!({"input": "a", "dimensions": "4"}), 8).is_err());
         // `encoding_format` is `float` or `base64`.
-        assert!(!parse_embedding_request(&json!({"input": "a"}), 8).unwrap().base64);
+        assert!(
+            !parse_embedding_request(&json!({"input": "a"}), 8)
+                .unwrap()
+                .base64
+        );
         assert!(
             parse_embedding_request(&json!({"input": "a", "encoding_format": "float"}), 8)
                 .unwrap()
@@ -2374,5 +2358,4 @@ mod tests {
         assert!(base64_f32(&[1.0, 1.0]).ends_with('='));
         assert!(!base64_f32(&[1.0, 1.0]).ends_with("=="));
     }
-
 }

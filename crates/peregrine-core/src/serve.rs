@@ -1306,22 +1306,11 @@ impl Engine {
             }
         }
         let n_dec = dec.len();
-        if self.slots.len() == 1 {
-            let s = &self.slots[0];
-            eprintln!(
-                "DBG slot {} want {:?} fed {} prefill_len {} chunk {} dec {} pre {}",
-                s.id, s.want, s.fed, s.prefill_len(), chunk, n_dec, pre.len()
-            );
-        }
         let mut tokens: Vec<u32> = Vec::new();
         let mut positions: Vec<usize> = Vec::new();
         let mut map: Vec<usize> = Vec::new();
         // Cache order: the decode slots, then the prefilled ones.
-        let order: Vec<usize> = dec
-            .iter()
-            .copied()
-            .chain(pre.iter().map(|p| p.0))
-            .collect();
+        let order: Vec<usize> = dec.iter().copied().chain(pre.iter().map(|p| p.0)).collect();
         for (ci, &i) in dec.iter().enumerate() {
             tokens.push(self.slots[i].next);
             positions.push(self.slots[i].pos);
@@ -1408,10 +1397,8 @@ impl Engine {
             };
             if pooling == Pooling::Mean {
                 let base = row0 * d_model;
-                self.slots[i].pool_accumulate(
-                    &self.state.hidden[base..base + take * d_model],
-                    d_model,
-                );
+                self.slots[i]
+                    .pool_accumulate(&self.state.hidden[base..base + take * d_model], d_model);
             }
         }
         let mut pooled_out: Vec<Emission> = Vec::new();
@@ -1453,10 +1440,11 @@ impl Engine {
                 embedding: Some(vector),
             });
         }
-        if !pooled_out.is_empty() {
-            self.reap(&pooled_out);
-        }
+        // The decode slots are reaped by `finish_decode` after it reads them; the pooled ones
+        // are reaped here, after `finish_decode` has used its slot indices (`reap` compacts
+        // the slot list, so it must not run while an index into it is still live).
         if n_dec == 0 {
+            self.reap(&pooled_out);
             // A prompt chunk: what it cost is the prompt's own time.
             self.last_step = StepReport {
                 stats: self.stats.since(&before),
@@ -1470,6 +1458,7 @@ impl Engine {
         }
         let mut out = self.finish_decode(&dec, &tokens[..n_dec], elapsed * n_dec as f64 / rows);
         out.append(&mut pooled_out);
+        self.reap(&pooled_out);
         self.last_step = StepReport {
             stats: self.stats.since(&before),
             secs: t0.elapsed().as_secs_f64(),

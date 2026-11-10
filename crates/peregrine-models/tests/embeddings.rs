@@ -119,7 +119,10 @@ fn embed_batch(
         assert!(steps < 100_000, "the engine made no progress");
     }
     Run {
-        vectors: out.into_iter().map(|v| v.expect("a vector per text")).collect(),
+        vectors: out
+            .into_iter()
+            .map(|v| v.expect("a vector per text"))
+            .collect(),
         emissions,
     }
 }
@@ -184,10 +187,15 @@ fn a_texts_vector_is_bit_identical_alone_in_batches_and_beside_a_chat_slot() {
             None,
         )
         .vectors[0]
-        .clone();
+            .clone();
 
         // Batching: 2, 7 and 64 texts of mixed lengths, with different chunks and thread counts.
-        for (n, chunk, threads) in [(2usize, 64usize, 1usize), (7, 1, 2), (64, 64, 4), (7, 64, 1)] {
+        for (n, chunk, threads) in [
+            (2usize, 64usize, 1usize),
+            (7, 1, 2),
+            (64, 64, 4),
+            (7, 64, 1),
+        ] {
             let mut texts = Vec::with_capacity(n);
             for i in 0..n {
                 // The probe sits at a different place in each batch; every other text has a
@@ -241,7 +249,11 @@ fn a_texts_vector_is_bit_identical_alone_in_batches_and_beside_a_chat_slot() {
             "the pooled slot finished"
         );
         assert!(
-            run.emissions.iter().filter(|e| e.embedding.is_none()).count() >= 4,
+            run.emissions
+                .iter()
+                .filter(|e| e.embedding.is_none())
+                .count()
+                >= 4,
             "the chat slot decoded its four tokens"
         );
     }
