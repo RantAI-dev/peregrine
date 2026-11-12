@@ -36,10 +36,12 @@ pub struct BenchArgs {
     /// comparing against an engine started with `-t N`.
     #[arg(long)]
     pub threads: Option<usize>,
-    /// Experimental and lossy: prompt tokens read their Q4_K and Q6_K weights from an
-    /// 8-bit copy built at load. Prompts get faster and a reply can differ from the
-    /// default engine's; the accuracy report is not published yet (roadmap S5.4c).
-    /// Generated tokens keep the exact kernels. Off by default.
+    /// Lossy, and off by default: prompt tokens read their Q4_K and Q6_K weights from
+    /// an 8-bit copy built at load, so prompts are 1.2-1.5x faster. On Llama 3.2 1B
+    /// Q4_K_M the prompt's logits move 0.0035 nats of mean KL divergence from the
+    /// default engine's and 96.7 % of positions keep the same top token (the report:
+    /// benchmarks/results/desktop-zen5-2026-11-12-s5.4c/). Generated tokens keep the
+    /// exact kernels, on a cache the 8-bit prompt wrote, so a reply can differ.
     #[arg(long = "fast-prompt", default_value_t = false)]
     pub fast_prompt: bool,
 }
