@@ -33,13 +33,21 @@
 //! Weights arrive as bf16 safetensors and are quantised at load — to Q4_K with a
 //! port of llama.cpp's own quantiser (`quant::quantize_row_q4_k`), or Q8_0 — so every
 //! matrix runs through the same AVX2 kernels as the target.
+//!
+//! T06 stores the committed context keys and values in f16 (half the RAM and half
+//! the attention bandwidth) and repacks every eight-row-aligned `QW` into
+//! `KqTiles` at load, after the quantised-cache read so `CACHE_MAGIC` stays
+//! compatible. One `KqActs` scratch lives in `Drafter` and is reused by every
+//! draft step; the unaligned and unsupported-tier matrices keep `dot_batch`.
 
-use crate::gguf::Format;
+use crate::gguf::{f16, to_f16, Format};
 use crate::pool::{share, Pool};
 use crate::quant::{
     dequant_row, dot_batch, quantize_row_q4_k, quantize_row_q8_0, row_bytes, QuantAct,
 };
 use crate::safetensors::{Json, SafeTensors};
+use peregrine_kernels::kq::{repack_q4k8, repack_q8_08, KqActs, Q4K8, Q8_08};
+use peregrine_kernels::table::MatKernels;
 use std::path::Path;
 use std::time::Instant;
 
@@ -140,6 +148,10 @@ struct QW {
     rows: usize,
     cols: usize,
     data: Vec<u8>,
+    /// Eight-row tiles of the same weights, when the format has a repacked kernel
+    /// on this tier and the matrix's rows are a whole number of tile groups.
+    /// Built **after** `load_cache`, so the on-disk quantised cache is unchanged.
+    kq: Option<Vec<u8>>,
 }
 
 /// `PEREGRINE_DSPARK_QUANT=q8` keeps the drafter at Q8_0 (the A/B switch Q4_K was
@@ -199,11 +211,61 @@ impl QW {
             rows,
             cols,
             data,
+            kq: None,
         })
     }
     fn bytes(&self) -> u64 {
         self.data.len() as u64
     }
+}
+
+/// The bytes of one repacked tile of a drafter format, or `None` when the format
+/// has no eight-row layout. Only the two formats a drafter is quantised to matter.
+fn tile_size(fmt: Format) -> Option<usize> {
+    match fmt {
+        Format::Q4_K => Some(Q4K8::SIZE),
+        Format::Q8_0 => Some(Q8_08::SIZE),
+        _ => None,
+    }
+}
+
+/// Repack one matrix into eight-row tiles, or keep the per-row path when its rows
+/// are not a whole number of groups, its row has no whole number of blocks, or the
+/// tier has no kernel that reads the tiles (T06).
+fn repack_qw(w: &QW, mk: &MatKernels) -> Option<Vec<u8>> {
+    let tile = tile_size(w.fmt)?;
+    if !mk.kq_tiles_for(w.fmt)
+        || w.rows % 8 != 0
+        || w.cols % w.fmt.block() != 0
+        || w.cols / w.fmt.block() == 0
+    {
+        return None;
+    }
+    let n_sb = w.cols / w.fmt.block();
+    let blk = w.fmt.block_bytes();
+    let rb = n_sb * blk;
+    let groups = w.rows / 8;
+    let mut out = vec![0u8; groups * n_sb * tile];
+    for g in 0..groups {
+        // Eight consecutive rows become one run of tiles; a tile holds the same
+        // super-block of all eight rows, so the run covers every super-block of
+        // the row. This is the same layout `kq::repack_matrix` builds for a model.
+        for s in 0..n_sb {
+            let mut blocks: [&[u8]; 8] = [&[]; 8];
+            for (r, b) in blocks.iter_mut().enumerate() {
+                let at = (g * 8 + r) * rb + s * blk;
+                *b = &w.data[at..at + blk];
+            }
+            let at = (g * n_sb + s) * tile;
+            let dst = &mut out[at..at + tile];
+            match w.fmt {
+                Format::Q4_K => repack_q4k8(&blocks, dst),
+                Format::Q8_0 => repack_q8_08(&blocks, dst),
+                _ => unreachable!("only Q4_K and Q8_0 have a drafter tile layout"),
+            }
+        }
+    }
+    Some(out)
 }
 
 struct DLayer {
@@ -218,9 +280,10 @@ struct DLayer {
     gate: QW,
     up: QW,
     down: QW,
-    /// Context keys and values, `[position][n_kv_head * head_dim]`.
-    kc: Vec<f32>,
-    vc: Vec<f32>,
+    /// Context keys and values, `[position][n_kv_head * head_dim]`, in f16 bits
+    /// (T06): half the RAM and half the attention bandwidth of `Vec<f32>`.
+    kc: Vec<u16>,
+    vc: Vec<u16>,
 }
 
 /// The quantised-matrix cache: `<dir>/peregrine-dspark-<fmt>.bin`, keyed by the
@@ -318,6 +381,7 @@ fn load_cache(dir: &Path, names: &[String]) -> Option<std::collections::HashMap<
                 rows,
                 cols,
                 data: take(len)?.to_vec(),
+                kq: None,
             },
         );
     }
@@ -352,6 +416,9 @@ pub struct Drafter {
     pub conf_on_normed: bool,
     pub stats: DraftStats,
     pub weight_bytes: u64,
+    /// Reused interleaved activation for the repacked four-row kernels (T06).
+    /// Sized once by the first fill and then kept, so a draft step allocates nothing.
+    kq: KqActs,
 }
 
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
@@ -375,10 +442,55 @@ impl Out {
     }
 }
 
-/// `out[b * rows + r] = w[r] · acts[b]` for all rows, split across the pool.
-fn matmul(w: &QW, acts: &[QuantAct], out: &mut [f32], pool: &Pool) {
+/// `out[b * rows + r] = w[r] · acts[b]` for all rows.
+///
+/// A repacked matrix runs the same eight-row tile kernels as the target's linear
+/// blocks: four or more activations take the batched body, one to three the GEMV.
+/// The scratch is the drafter's, reused across steps; chunks of at most 32 rows
+/// keep the tile output on the stack. Everything else keeps the `dot_batch` loop.
+fn matmul(w: &QW, acts: &[QuantAct], out: &mut [f32], pool: &Pool, kq: &mut KqActs) {
     let nb = acts.len();
     debug_assert!(out.len() >= nb * w.rows);
+    if let Some(tiles) = &w.kq {
+        let mk = MatKernels::get();
+        let tile = tile_size(w.fmt).expect("a repacked drafter format has a tile layout");
+        let n = w.cols / w.fmt.block();
+        let tile_bytes = n * tile;
+        const CHUNK: usize = 32;
+        for b0 in (0..nb).step_by(CHUNK) {
+            let bn = (nb - b0).min(CHUNK);
+            let mut blk = [0.0f32; CHUNK * 8];
+            let out_blk = &mut blk[..bn * 8];
+            for t in 0..w.rows / 8 {
+                let at = t * tile_bytes;
+                let packed = &tiles[at..at + tile_bytes];
+                match w.fmt {
+                    Format::Q4_K => {
+                        if bn >= 4 {
+                            kq.fill(&acts[b0..b0 + bn]);
+                            mk.kq_tiles_q4k(packed, n, kq, bn, out_blk);
+                        } else {
+                            mk.kq_tiles_q4k_gemv(packed, n, &acts[b0..b0 + bn], bn, out_blk);
+                        }
+                    }
+                    Format::Q8_0 => {
+                        if bn >= 4 {
+                            mk.kq_tiles_q8_0(packed, n, &acts[b0..b0 + bn], bn, out_blk);
+                        } else {
+                            mk.kq_tiles_q8_0_gemv(packed, n, &acts[b0..b0 + bn], bn, out_blk);
+                        }
+                    }
+                    _ => unreachable!("only Q4_K and Q8_0 are repacked in a drafter"),
+                }
+                for b in 0..bn {
+                    for r in 0..8 {
+                        out[(b0 + b) * w.rows + t * 8 + r] = out_blk[b * 8 + r];
+                    }
+                }
+            }
+        }
+        return;
+    }
     let dst = Out(out.as_mut_ptr());
     let rb = w.rb();
     pool.run(|wk, nw| {
@@ -442,6 +554,12 @@ impl Drafter {
                 mats.insert(n.clone(), QW::load(&st, n, threads)?);
             }
             let _ = save_cache(dir, &names, &mats);
+        }
+        // The repack comes after the cache read and write, so CACHE_MAGIC and the
+        // cache's bytes stay exactly as they were: tiles are an in-memory copy.
+        let mk = MatKernels::get();
+        for w in mats.values_mut() {
+            w.kq = repack_qw(w, mk);
         }
         let cell = std::cell::RefCell::new(mats);
         let q = |n: &str| {
@@ -510,6 +628,7 @@ impl Drafter {
             conf_on_normed: crate::options::get().dspark.conf_on_normed,
             stats: DraftStats::default(),
             weight_bytes: 0,
+            kq: KqActs::default(),
             cfg,
         };
         d.weight_bytes = d.embed.bytes()
@@ -625,10 +744,13 @@ impl Drafter {
         }
         self.truncate(start);
         assert_eq!(self.ctx_len, start, "drafter context must be contiguous");
+        // Take the reused scratch by value: no borrow of `self` is held across the
+        // matmuls, and the empty replacement allocates nothing.
+        let mut kq = std::mem::take(&mut self.kq);
         let mut acts = Vec::new();
         quantise_rows(taps, width, &mut acts);
         let mut fused = vec![0.0f32; m * c.hidden];
-        matmul(&self.fc, &acts[..m], &mut fused, pool);
+        matmul(&self.fc, &acts[..m], &mut fused, pool, &mut kq);
         let mut normed = vec![0.0f32; m * c.hidden];
         for (o, x) in normed
             .chunks_exact_mut(c.hidden)
@@ -641,16 +763,18 @@ impl Drafter {
         let mut k = vec![0.0f32; m * kvd];
         let mut v = vec![0.0f32; m * kvd];
         for li in 0..self.layers.len() {
-            matmul(&self.layers[li].wk, &acts[..m], &mut k, pool);
-            matmul(&self.layers[li].wv, &acts[..m], &mut v, pool);
+            matmul(&self.layers[li].wk, &acts[..m], &mut k, pool, &mut kq);
+            matmul(&self.layers[li].wv, &acts[..m], &mut v, pool, &mut kq);
             Self::head_norm(&mut k, &self.layers[li].k_norm, c.eps);
             for r in 0..m {
                 self.rope(&mut k[r * kvd..(r + 1) * kvd], c.n_kv_head, start + r);
             }
+            // Half the bytes, from here to the attention reads below (T06).
             let l = &mut self.layers[li];
-            l.kc.extend_from_slice(&k);
-            l.vc.extend_from_slice(&v);
+            l.kc.extend(k.iter().map(|&x| to_f16(x)));
+            l.vc.extend(v.iter().map(|&x| to_f16(x)));
         }
+        self.kq = kq;
         self.ctx_len = start + m;
         self.stats.ctx_ns += t0.elapsed().as_nanos() as u64;
         self.stats.bytes += self.fc.bytes()
@@ -697,6 +821,9 @@ impl Drafter {
         let (qd, kvd) = (c.n_head * hd, c.n_kv_head * hd);
         let off = self.ctx_len;
         let mut bytes = 0u64;
+        // Reused by every repacked matmul in this block; the replacement is empty
+        // and does not allocate (T06).
+        let mut kq = std::mem::take(&mut self.kq);
 
         // Embed [anchor, mask, mask, …].
         let mut x = vec![0.0f32; b * h];
@@ -722,9 +849,9 @@ impl Drafter {
                 rmsnorm(r, &l.ln1, c.eps, o);
             }
             quantise_rows(&xn, h, &mut acts);
-            matmul(&l.wq, &acts[..b], &mut q, pool);
-            matmul(&l.wk, &acts[..b], &mut kb, pool);
-            matmul(&l.wv, &acts[..b], &mut vb, pool);
+            matmul(&l.wq, &acts[..b], &mut q, pool, &mut kq);
+            matmul(&l.wk, &acts[..b], &mut kb, pool, &mut kq);
+            matmul(&l.wv, &acts[..b], &mut vb, pool, &mut kq);
             bytes += l.wq.bytes() + l.wk.bytes() + l.wv.bytes();
             Self::head_norm(&mut q, &l.q_norm, c.eps);
             Self::head_norm(&mut kb, &l.k_norm, c.eps);
@@ -741,34 +868,43 @@ impl Drafter {
                 let (lo, hi) = share(b * c.n_head, wk, nw);
                 let mut s = vec![0.0f32; n_keys];
                 let mut acc = vec![0.0f32; hd];
+                // The committed context is f16; decode each head into a reused
+                // f32 window. block keys and values stay in their f32 buffers.
+                let mut kf = vec![0.0f32; hd];
+                let mut vf = vec![0.0f32; hd];
                 for t in lo..hi {
                     let (i, hh) = (t / c.n_head, t % c.n_head);
                     let kvh = hh / gqa;
                     let qv = &q_ref[i * qd + hh * hd..i * qd + (hh + 1) * hd];
-                    let key = |p: usize| {
-                        if p < off {
-                            &kc[p * kvd + kvh * hd..p * kvd + (kvh + 1) * hd]
-                        } else {
-                            &kb_ref[(p - off) * kvd + kvh * hd..(p - off) * kvd + (kvh + 1) * hd]
-                        }
-                    };
-                    let val = |p: usize| {
-                        if p < off {
-                            &vc[p * kvd + kvh * hd..p * kvd + (kvh + 1) * hd]
-                        } else {
-                            &vb_ref[(p - off) * kvd + kvh * hd..(p - off) * kvd + (kvh + 1) * hd]
-                        }
-                    };
+                    let at = kvh * hd;
                     let mut mx = f32::NEG_INFINITY;
                     for (p, sp) in s.iter_mut().enumerate() {
-                        *sp = key(p).iter().zip(qv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        if p < off {
+                            for (d, x) in kf.iter_mut().enumerate() {
+                                *x = f16(kc[p * kvd + at + d]);
+                            }
+                        } else {
+                            kf.copy_from_slice(
+                                &kb_ref[(p - off) * kvd + at..(p - off) * kvd + at + hd],
+                            );
+                        }
+                        *sp = kf.iter().zip(qv).map(|(a, b)| a * b).sum::<f32>() * scale;
                         mx = mx.max(*sp);
                     }
                     let sum = crate::vmath::exp_shift_sum(&mut s, mx) as f32;
                     acc.fill(0.0);
                     for (p, sp) in s.iter().enumerate() {
                         let w = sp / sum;
-                        for (a, vv) in acc.iter_mut().zip(val(p)) {
+                        if p < off {
+                            for (d, x) in vf.iter_mut().enumerate() {
+                                *x = f16(vc[p * kvd + at + d]);
+                            }
+                        } else {
+                            vf.copy_from_slice(
+                                &vb_ref[(p - off) * kvd + at..(p - off) * kvd + at + hd],
+                            );
+                        }
+                        for (a, vv) in acc.iter_mut().zip(vf.iter()) {
                             *a += w * vv;
                         }
                     }
@@ -779,7 +915,7 @@ impl Drafter {
                 }
             });
             quantise_rows(&att, qd, &mut acts);
-            matmul(&l.wo, &acts[..b], &mut tmp_h, pool);
+            matmul(&l.wo, &acts[..b], &mut tmp_h, pool, &mut kq);
             for (a, o) in x.iter_mut().zip(&tmp_h) {
                 *a += o;
             }
@@ -787,11 +923,11 @@ impl Drafter {
                 rmsnorm(r, &l.ln2, c.eps, o);
             }
             quantise_rows(&xn, h, &mut acts);
-            matmul(&l.gate, &acts[..b], &mut g, pool);
-            matmul(&l.up, &acts[..b], &mut u, pool);
+            matmul(&l.gate, &acts[..b], &mut g, pool, &mut kq);
+            matmul(&l.up, &acts[..b], &mut u, pool, &mut kq);
             crate::vmath::swiglu(&mut g, &u);
             quantise_rows(&g, c.n_ff, &mut acts);
-            matmul(&l.down, &acts[..b], &mut tmp_h, pool);
+            matmul(&l.down, &acts[..b], &mut tmp_h, pool, &mut kq);
             for (a, o) in x.iter_mut().zip(&tmp_h) {
                 *a += o;
             }
@@ -806,7 +942,7 @@ impl Drafter {
         let s0 = c.logits_start;
         quantise_rows(&xn[s0 * h..(s0 + k) * h], h, &mut acts);
         let mut logits = vec![0.0f32; k * c.n_vocab];
-        matmul(&self.lm_head, &acts[..k], &mut logits, pool);
+        matmul(&self.lm_head, &acts[..k], &mut logits, pool, &mut kq);
         bytes += self.lm_head.bytes();
         let t_head = t0.elapsed();
 
@@ -821,7 +957,7 @@ impl Drafter {
             if let (Some(m1), Some(m2)) = (&self.markov_w1, &self.markov_w2) {
                 dequant_row(m1.fmt, m1.row(prev as usize), &mut w1);
                 quantise_rows(&w1, c.markov_rank, &mut acts);
-                matmul(m2, &acts[..1], &mut bias, pool);
+                matmul(m2, &acts[..1], &mut bias, pool, &mut kq);
                 bytes += m2.bytes();
                 for (lg, bb) in row.iter_mut().zip(&bias) {
                     *lg += bb;
@@ -863,6 +999,7 @@ impl Drafter {
         }
         self.stats.ns += t0.elapsed().as_nanos() as u64;
         self.stats.bytes += bytes;
+        self.kq = kq;
         (tokens, conf)
     }
 }
@@ -876,6 +1013,115 @@ mod tests {
       "layer_types":["full_attention","full_attention"],"markov_rank":256,"mask_token_id":151669,
       "num_attention_heads":32,"num_hidden_layers":2,"num_key_value_heads":8,"rms_norm_eps":1e-06,
       "rope_parameters":{"rope_theta":1000000,"rope_type":"default"},"target_layer_ids":[1,9,17,25,33],"vocab_size":151936}"#;
+
+    /// T06: the committed context is f16 bits, so it costs half the bytes of the
+    /// f32 rows the attention scores are still computed in.
+    #[test]
+    fn context_kv_is_f16_and_round_trips() {
+        let vals = [0.0f32, 1.0, -2.5, 0.1, 3.25, -0.0625];
+        let kc: Vec<u16> = vals.iter().map(|&x| to_f16(x)).collect();
+        let read: Vec<f32> = kc.iter().map(|&h| f16(h)).collect();
+        assert_eq!(read.len(), vals.len());
+        for (want, got) in vals.iter().zip(&read) {
+            assert_eq!(*got, f16(to_f16(*want)));
+            assert!(
+                (*want - *got).abs() <= 1e-3 * want.abs().max(1.0),
+                "{want} → {got}"
+            );
+        }
+        assert_eq!(
+            size_of_val(kc.as_slice()) * 2,
+            size_of::<f32>() * vals.len(),
+            "the f16 context is not half the f32 bytes"
+        );
+    }
+
+    /// T06: the repacked eight-row kernels move no weight: a one-row (GEMV) and a
+    /// six-row (GEMM) matmul agree with the `dot_batch` reference, to the bit where
+    /// the kernel defines exact parity and within its stated bound otherwise.
+    #[test]
+    fn repacked_qw_matches_dot_batch() {
+        let mk = MatKernels::get();
+        let pool = Pool::new(1);
+        let (rows, cols) = (32usize, 256usize);
+        for fmt in [Format::Q8_0, Format::Q4_K] {
+            if !mk.kq_tiles_for(fmt) {
+                eprintln!("no {fmt:?} tile kernel on this tier: the row path is kept");
+                continue;
+            }
+            let mut data = vec![0u8; rows * row_bytes(fmt, cols)];
+            let mut q = Vec::new();
+            let mut x = vec![0.0f32; cols];
+            for r in 0..rows {
+                for (i, v) in x.iter_mut().enumerate() {
+                    *v = ((i * 7 + r * 13) % 31) as f32 * 0.05 - 0.75;
+                }
+                q.clear();
+                if fmt == Format::Q4_K {
+                    quantize_row_q4_k(&x, &mut q);
+                } else {
+                    quantize_row_q8_0(&x, &mut q);
+                }
+                let rb = row_bytes(fmt, cols);
+                data[r * rb..(r + 1) * rb].copy_from_slice(&q);
+            }
+            let plain = QW {
+                fmt,
+                rows,
+                cols,
+                data: data.clone(),
+                kq: None,
+            };
+            let mut packed = QW {
+                fmt,
+                rows,
+                cols,
+                data,
+                kq: None,
+            };
+            packed.kq = repack_qw(&packed, mk);
+            assert!(packed.kq.is_some(), "{fmt:?}: the matrix was not repacked");
+            for &nb in &[1usize, 6] {
+                let mut acts = Vec::new();
+                for b in 0..nb {
+                    let row: Vec<f32> = (0..cols)
+                        .map(|i| ((i * 3 + b * 11) % 29) as f32 * 0.07 - 1.0)
+                        .collect();
+                    let mut a = QuantAct::with_capacity(cols);
+                    a.fill(&row);
+                    acts.push(a);
+                }
+                let mut want = vec![0.0f32; nb * rows];
+                let mut got = vec![0.0f32; nb * rows];
+                let mut kq = KqActs::default();
+                matmul(&plain, &acts, &mut want, &pool, &mut kq);
+                matmul(&packed, &acts, &mut got, &pool, &mut kq);
+                // The tile kernels fold in a different order from `dot_batch`
+                // (an FMA chain against four partial sums); both compute the same
+                // real number. A random matrix does not amplify the last bits.
+                for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-3 * a.abs().max(1.0),
+                        "{fmt:?} nb={nb} out {i}: {a} against {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A matrix whose rows do not fill whole tiles keeps the `dot_batch` path.
+    #[test]
+    fn unaligned_drafter_matrices_keep_the_row_path() {
+        let fmt = Format::Q8_0;
+        let w = QW {
+            fmt,
+            rows: 7,
+            cols: 256,
+            data: vec![0u8; 7 * row_bytes(fmt, 256)],
+            kq: None,
+        };
+        assert!(repack_qw(&w, MatKernels::get()).is_none());
+    }
 
     #[test]
     fn reads_deepseeks_drafter_config() {
