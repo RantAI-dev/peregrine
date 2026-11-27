@@ -1086,14 +1086,14 @@ pub(crate) fn run_range<O: RowSink>(
             // position: rows of one batch row always do, and different batch rows do
             // when their windows happen to start together.
             //
-            // On aarch64's F16-direct tile four rows can, when all four see exactly the
-            // same positions: the four-row body keeps sixteen accumulation chains in
-            // flight where the pair keeps eight, and it reads the K tile once for four
-            // rows instead of once per pair (S4.9t).
+            // On aarch64's and AVX-512's F16-direct tile four rows can, when all four
+            // see exactly the same positions: the four-row body keeps sixteen
+            // accumulation chains in flight where the pair keeps eight, and widens
+            // the K tile once for four rows instead of once per pair (S4.9t, X02).
             let mut rows = 1usize;
             let mut len1 = 0usize;
             if pairs {
-                if four_rows_see_the_same(sh, &ctx_of, lr, sub, blk, bn) {
+                if direct && four_rows_see_the_same(sh, &ctx_of, lr, sub, blk, bn, hd) {
                     rows = 4;
                 } else if lr + 1 < sub && vis_range(sh, ctx_of[lr + 1], blk, bn).0 == start {
                     rows = 2;
@@ -1143,10 +1143,12 @@ pub(crate) fn run_range<O: RowSink>(
         let pair_mix = v16.is_some() && pairs;
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let pair_mix = false;
-        // Four rows over one V tile is an aarch64 body (S4.9t).
+        // Four rows over one V tile: NEON (S4.9t) and, since X02, AVX-512.
         #[cfg(target_arch = "aarch64")]
         let quad_mix = v16.is_some() && pairs;
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        let quad_mix = v16.is_some() && pairs && avx512_attn(hd);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let quad_mix = false;
         let mut lr = 0;
         while lr < sub {
@@ -1241,7 +1243,24 @@ pub(crate) fn run_range<O: RowSink>(
                                 }
                             }
                             #[cfg(target_arch = "x86_64")]
-                            if two {
+                            if four {
+                                // SAFETY: `avx512_attn(hd)` is part of `quad_mix`, so
+                                // the tier has the 16-lane bodies and `hd` is a
+                                // multiple of 16; `v` holds this piece's halves, `s`
+                                // four rows of scores at `BLOCK`, and `o` four rows
+                                // of `hd` accumulators.
+                                unsafe {
+                                    mix_f16_quad_avx512(
+                                        &mut sc.o[lr * hd..],
+                                        &alpha,
+                                        &sc.s_tile[lr * BLOCK + base..],
+                                        BLOCK,
+                                        len,
+                                        halves,
+                                        hd,
+                                    )
+                                };
+                            } else if two {
                                 let s0 = &sc.s_tile[lr * BLOCK + base..][..len];
                                 let s1 = &sc.s_tile[(lr + 1) * BLOCK + base..][..len];
                                 let (lo, hi) = sc.o.split_at_mut((lr + 1) * hd);
@@ -1462,11 +1481,14 @@ pub(crate) fn run_row<O: RowSink>(
 }
 
 /// Whether four rows of the task — `lr .. lr + 4` — see exactly the same part of the
-/// tile, so one pass can score all four (`scores_f16_tile4`).
+/// tile, so one pass can score all four (`scores_f16_tile4` on NEON,
+/// `scores_f16_tile4_avx512` on x86).
 ///
 /// The four-row body shares only the loaded key; each row's tree and accumulators are
 /// its own, so which rows a pass groups cannot move a bit. It needs all four to have
-/// the same visible range because the kernel writes four equal-length rows.
+/// the same visible range because the kernel writes four equal-length rows. On x86
+/// it also needs the sixteen-lane tier and a whole-16 head width: the widened load
+/// takes sixteen halves at a time and the value mix is the tier's zmm body.
 fn four_rows_see_the_same(
     sh: &Shape<'_>,
     ctx_of: &[usize; MAX_PARTIAL_ROWS],
@@ -1474,8 +1496,15 @@ fn four_rows_see_the_same(
     sub: usize,
     blk: usize,
     bn: usize,
+    hd: usize,
 ) -> bool {
-    if !cfg!(target_arch = "aarch64") || lr + 4 > sub {
+    #[cfg(target_arch = "x86_64")]
+    let tier_ok = avx512_attn(hd);
+    #[cfg(target_arch = "aarch64")]
+    let tier_ok = true;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let tier_ok = false;
+    if !tier_ok || lr + 4 > sub {
         return false;
     }
     let want = vis_range(sh, ctx_of[lr], blk, bn);
@@ -1507,6 +1536,26 @@ fn score_tile(
 ) {
     // The four-row pass reads the tile's own halves and four rows of the scratch; it
     // is handled before the row-wise slices are taken so all four rows are one slice.
+    #[cfg(target_arch = "x86_64")]
+    if rows == 4 {
+        let k = k16.expect("the four-row tile needs the F16 cache");
+        let k = &k[j_start * hd * 2..];
+        // SAFETY: `avx512_attn(hd)` is part of the caller's four-row gate, so the
+        // tier has AVX-512F/FMA/F16C and `hd` is a multiple of 16; `k` holds the
+        // tile's keys and `s_tile` four rows of `BLOCK` floats.
+        unsafe {
+            scores_f16_tile4_avx512(
+                &sc.q[lr * hd..],
+                k,
+                len,
+                hd,
+                scale,
+                &mut sc.s_tile[lr * BLOCK..],
+                BLOCK,
+            )
+        };
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     if rows == 4 {
         let k = k16.expect("the four-row tile needs the F16 cache");
@@ -2853,6 +2902,121 @@ unsafe fn scores_f16_pair(
     }
 }
 
+/// Four query rows scored against one F16 K tile, sixteen lanes widened at a time.
+///
+/// The *only* thing shared between the four rows is the widening: one
+/// `_mm512_cvtph_ps` turns sixteen stored halves into the two eight-lane vectors a
+/// row's eight-wide accumulator block reads, instead of one `_mm256_cvtph_ps` per
+/// row. Each row's accumulator takes the same ascending FMA chain over the
+/// eight-dimension blocks and the same `T8` tree and scale multiply as
+/// [`scores_f16`], so no bit can move. Eight accumulators and the two key halves are
+/// live at once: sixteen accumulators (four rows × four keys) would spill on an
+/// AVX2 register file, so the rows share the convert two keys at a time and the
+/// two-key `hadd` tree still reproduces the single-row four-key tree's T8 lane.
+///
+/// # Safety
+/// The CPU must have AVX-512F, FMA and F16C; `hd` a multiple of 16; `q` four rows of
+/// `hd` floats, `k` at least `vis · hd · 2` bytes and `s` four rows of `vis` floats
+/// at `stride`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scores_f16_tile4_avx512(
+    q: &[f32],
+    k: &[u8],
+    vis: usize,
+    hd: usize,
+    scale: f32,
+    s: &mut [f32],
+    stride: usize,
+) {
+    use std::arch::x86_64::*;
+    assert!(q.len() >= 4 * hd, "four query rows are needed");
+    assert!(
+        k.len() >= vis * hd * 2,
+        "the K tile is shorter than vis · hd"
+    );
+    assert!(
+        s.len() >= 3 * stride + vis,
+        "four score rows need 3 · stride + vis floats"
+    );
+    assert!(
+        hd.is_multiple_of(16),
+        "the widened load takes sixteen halves at a time"
+    );
+    let qs = [
+        q.as_ptr(),
+        q.as_ptr().add(hd),
+        q.as_ptr().add(2 * hd),
+        q.as_ptr().add(3 * hd),
+    ];
+    let kp = k.as_ptr();
+    let sc = _mm_set1_ps(scale);
+    let mut j = 0;
+    // Two keys at a time: eight ymm accumulators (four rows × two keys) fit beside
+    // the widened key halves, and the pair's `hadd` tree reduces both rows' T8
+    // sums in one shared tree — the single-row kernel's four-key tree, lane by
+    // lane. The widened zmm is split into its low and high halves and both are
+    // fma'd into the same accumulator in ascending dimension order; `q` is
+    // reloaded per row, which is what keeps the register file from spilling.
+    while j < vis {
+        for u0 in (0..4).step_by(2) {
+            if j + u0 >= vis {
+                break;
+            }
+            let u1 = u0 + 1;
+            let two = j + u1 < vis;
+            let mut a = [[_mm256_setzero_ps(); 2]; 4]; // [row][key]
+            let mut i = 0;
+            while i < hd {
+                // SAFETY: `k` holds `vis · hd` halves, `j + u0 < vis`, `i + 16 <= hd`.
+                let z0 = _mm512_cvtph_ps(_mm256_loadu_si256(
+                    kp.add(((j + u0) * hd + i) * 2) as *const __m256i
+                ));
+                let (kl0, kh0) = (_mm512_castps512_ps256(z0), _mm512_extractf32x8_ps(z0, 1));
+                let (kl1, kh1) = if two {
+                    // SAFETY: `j + u1 < vis` and `i + 16 <= hd`.
+                    let z1 = _mm512_cvtph_ps(_mm256_loadu_si256(
+                        kp.add(((j + u1) * hd + i) * 2) as *const __m256i
+                    ));
+                    (_mm512_castps512_ps256(z1), _mm512_extractf32x8_ps(z1, 1))
+                } else {
+                    (_mm256_setzero_ps(), _mm256_setzero_ps())
+                };
+                for r in 0..4 {
+                    // SAFETY: `q` holds four rows of `hd` floats and `i + 16 <= hd`.
+                    let qlo = _mm256_loadu_ps(qs[r].add(i));
+                    let qhi = _mm256_loadu_ps(qs[r].add(i + 8));
+                    a[r][0] = _mm256_fmadd_ps(qlo, kl0, a[r][0]);
+                    a[r][0] = _mm256_fmadd_ps(qhi, kh0, a[r][0]);
+                    if two {
+                        a[r][1] = _mm256_fmadd_ps(qlo, kl1, a[r][1]);
+                        a[r][1] = _mm256_fmadd_ps(qhi, kh1, a[r][1]);
+                    }
+                }
+                i += 16;
+            }
+            for r in 0..4 {
+                if two {
+                    // Lanes 0 and 1 of `(hadd, hadd, lo + hi)` are `T8(a0)` and
+                    // `T8(a1)` — each key's single-row score, then `· scale`.
+                    let t = _mm256_hadd_ps(a[r][0], a[r][1]);
+                    let t = _mm256_hadd_ps(t, t);
+                    let lo = _mm256_castps256_ps128(t);
+                    let hi = _mm256_extractf128_ps(t, 1);
+                    let mut pair = [0.0f32; 4];
+                    _mm_storeu_ps(pair.as_mut_ptr(), _mm_mul_ps(_mm_add_ps(lo, hi), sc));
+                    s[r * stride + j + u0] = pair[0];
+                    s[r * stride + j + u0 + 1] = pair[1];
+                } else {
+                    s[r * stride + j + u0] = hsum_grouped_ps(a[r][0]) * scale;
+                }
+            }
+        }
+        j += 4;
+    }
+}
+
 /// `o = α·o + Σ_j p_j · v_j` with V read from the cache as f16 and widened in
 /// registers. The output accumulators stay in registers across the whole block of
 /// positions; `j` accumulates ascending exactly as the widened kernel does.
@@ -3326,6 +3490,84 @@ unsafe fn mix_f16_pair_same_zmm(
             _mm512_storeu_ps(o1.as_mut_ptr().add(d0 + l * 16), a1[l]);
         }
         d0 += 64;
+    }
+}
+
+/// Four rows' sixteen-lane value mixes over one F16 V tile.
+///
+/// Each element's chain is the single-row `α·o` followed by `fma(p_j, v_j, acc)`
+/// for ascending `j`, and each stored V vector is widened once for all four rows.
+/// One sixteen-dimension lane block runs at a time — four row accumulators, one V
+/// vector and its weights live — so the zmm file never spills. No row's
+/// accumulator is folded into another's, so the four calls to [`mix_f16`] this
+/// replaces produce exactly the same bits.
+///
+/// # Safety
+/// The CPU must have AVX-512F, FMA and F16C; `hd` a multiple of 16; `o` four rows
+/// of `hd` floats, `p` four rows of `n` weights at `p_stride`, and `v` at least
+/// `n · hd · 2` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mix_f16_quad_avx512(
+    o: &mut [f32],
+    alphas: &[f32; 4],
+    p: &[f32],
+    p_stride: usize,
+    n: usize,
+    v: &[u8],
+    hd: usize,
+) {
+    use std::arch::x86_64::*;
+    assert!(o.len() >= 4 * hd, "four output rows are needed");
+    assert!(
+        p.len() >= 3 * p_stride + n,
+        "four rows of n weights are needed"
+    );
+    assert!(v.len() >= n * hd * 2, "the V tile is shorter than n");
+    assert!(
+        hd.is_multiple_of(16),
+        "the widened load takes sixteen halves at a time"
+    );
+    let vp = v.as_ptr();
+    let op = o.as_mut_ptr();
+    let pp = [
+        p.as_ptr(),
+        p.as_ptr().add(p_stride),
+        p.as_ptr().add(2 * p_stride),
+        p.as_ptr().add(3 * p_stride),
+    ];
+    let al = [
+        _mm512_set1_ps(alphas[0]),
+        _mm512_set1_ps(alphas[1]),
+        _mm512_set1_ps(alphas[2]),
+        _mm512_set1_ps(alphas[3]),
+    ];
+    let mut d0 = 0;
+    // One sixteen-lane block at a time, as the single-row body's four zmm groups
+    // and its tail: four accumulators, one widened value and four weights live.
+    while d0 < hd {
+        let lanes = (hd - d0).min(64) / 16;
+        for l in 0..lanes {
+            let at = d0 + l * 16;
+            let mut a = [_mm512_setzero_ps(); 4];
+            for r in 0..4 {
+                a[r] = _mm512_mul_ps(_mm512_loadu_ps(op.add(r * hd + at)), al[r]);
+            }
+            for j in 0..n {
+                // SAFETY: `v` holds `n · hd` halves and `at + 16 <= hd`.
+                let vv = _mm512_cvtph_ps(_mm256_loadu_si256(
+                    vp.add((j * hd + at) * 2) as *const __m256i
+                ));
+                for r in 0..4 {
+                    a[r] = _mm512_fmadd_ps(_mm512_set1_ps(*pp[r].add(j)), vv, a[r]);
+                }
+            }
+            for r in 0..4 {
+                _mm512_storeu_ps(op.add(r * hd + at), a[r]);
+            }
+        }
+        d0 += lanes * 16;
     }
 }
 
@@ -5963,6 +6205,127 @@ mod tests {
                 )
             };
             assert!(same_bits(&a, &b), "mix at vis {vis}");
+        }
+    }
+
+    /// Helper for X02's tests: random f16 halves, with subnormals (both signs and
+    /// the largest one) and negative values mixed in.
+    #[cfg(target_arch = "x86_64")]
+    fn x02_f16_tile(n: usize, seed: u64) -> Vec<u8> {
+        let vals = prng(seed, n);
+        let mut v = vec![0u8; n * 2];
+        for i in 0..n {
+            let bits = if i % 37 == 0 {
+                match (i / 37) % 3 {
+                    0 => 0x0001u16, // smallest positive subnormal
+                    1 => 0x8001,    // smallest negative subnormal
+                    _ => 0x03FF,    // largest subnormal
+                }
+            } else {
+                peregrine_kernels::quant::f32_to_f16(vals[i])
+            };
+            v[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        v
+    }
+
+    /// X02: the four-row score body is four single-row calls, bit for bit. Every
+    /// row keeps its own FMA chain and four-key reduction; only the f16 widening is
+    /// shared, and widening is exact.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn scores_f16_tile4_avx512_bit_identical_to_single_row() {
+        if !avx512_attn(64) {
+            return;
+        }
+        for (t, &hd) in [64usize, 128, 256].iter().enumerate() {
+            for (u, &len) in [1usize, 7, 16, 63, 64].iter().enumerate() {
+                let seed = 0xA020_0000 + (t * 5 + u) as u64;
+                let mut q = prng(seed, 4 * hd);
+                for x in &mut q {
+                    *x *= 64.0; // exercise rounding across large partial sums
+                }
+                let k = x02_f16_tile(len * hd, seed ^ 0x5A5A);
+                for &scale in &[0.125f32, 128.0, -3.25, 0.001] {
+                    let (mut got, mut want) = (vec![0.0f32; 4 * 64], vec![0.0f32; 4 * 64]);
+                    // SAFETY: the tier was checked; q/k/s hold the four rows, the
+                    // tile's `len · hd` halves, and four score rows at stride 64.
+                    unsafe {
+                        scores_f16_tile4_avx512(&q, &k, len, hd, scale, &mut got, 64);
+                        for r in 0..4 {
+                            scores_f16(
+                                &q[r * hd..(r + 1) * hd],
+                                &k,
+                                len,
+                                hd,
+                                scale,
+                                &mut want[r * 64..r * 64 + len],
+                            );
+                        }
+                    }
+                    for i in 0..4 * 64 {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want[i].to_bits(),
+                            "scores hd {hd} len {len} scale {scale} row {} key {}: {} vs {}",
+                            i / 64,
+                            i % 64,
+                            got[i],
+                            want[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// X02: four value mixes in one pass over V are four single-row mixes, bit for
+    /// bit, even with distinct alphas (including a negative one) and subnormal V.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn mix_f16_quad_avx512_bit_identical_to_single_row() {
+        if !avx512_attn(64) {
+            return;
+        }
+        for (t, &hd) in [64usize, 128, 256].iter().enumerate() {
+            for (u, &len) in [1usize, 7, 16, 63, 64].iter().enumerate() {
+                let seed = 0xA021_0000 + (t * 5 + u) as u64;
+                let mut o = prng(seed, 4 * hd);
+                for x in &mut o {
+                    *x *= 16.0;
+                }
+                let alphas = [0.75f32, -1.25, 1.0, 0.0];
+                let p = prng(seed ^ 0x1234, 4 * 64);
+                let v = x02_f16_tile(len * hd, seed ^ 0xABCD);
+                let (mut got, mut want) = (o.clone(), o);
+                // SAFETY: the tier was checked; o/p/v hold four rows of hd, four
+                // rows of 64 weights and the tile's `len · hd` halves.
+                unsafe {
+                    mix_f16_quad_avx512(&mut got, &alphas, &p, 64, len, &v, hd);
+                    for r in 0..4 {
+                        mix_f16(
+                            &mut want[r * hd..(r + 1) * hd],
+                            alphas[r],
+                            &p[r * 64..r * 64 + len],
+                            &v,
+                            hd,
+                        );
+                    }
+                }
+                for r in 0..4 {
+                    for d in 0..hd {
+                        let a = got[r * hd + d].to_bits();
+                        let b = want[r * hd + d].to_bits();
+                        assert_eq!(
+                            a,
+                            b,
+                            "mix hd {hd} len {len} row {r} dim {d}: {} vs {}",
+                            got[r * hd + d],
+                            want[r * hd + d]
+                        );
+                    }
+                }
+            }
         }
     }
     // ---- S5.4j: the fast prompt mode's attention order ----

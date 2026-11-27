@@ -38,7 +38,7 @@ pub struct BenchArgs {
     pub threads: Option<usize>,
     /// Experimental, lossy, and off by default: prompt tokens read the weights of the formats whose
     /// 8-bit form beats this CPU tier's exact kernel from an 8-bit copy built at
-    /// load (AVX-512: Q4_K and Q6_K; AVX2: Q6_K; aarch64 with `dotprod`/`i8mm`:
+    /// load (AVX-512: Q4_K, Q6_K and Q5_0; AVX2: Q6_K; aarch64 with `dotprod`/`i8mm`:
     /// Q4_K, Q6_K and Q5_0; aarch64 without them: Q4_K and Q6_K; a tier with no SIMD
     /// body: none, so the option changes nothing), and on AVX-512 a prompt row's
     /// attention is computed in the mode's own summation order too (a tiled order of
