@@ -16,6 +16,10 @@
 mod mock;
 
 pub use mock::{mock_k, mock_scalar, mock_v, Geometry, MockOffload};
+/// macOS Accelerate FP32 GEMM backend. Enabled by `npu-accelerate` on macOS only;
+/// default builds neither compile nor link it (ADR 0002 / ADR 0009).
+#[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
+pub mod accelerate;
 // The ABI lives in `peregrine-core` (zero dependencies) so the engine can accept
 // a backend without depending on this crate. Re-export it unchanged (ADR 0009).
 pub use peregrine_core::offload::*;

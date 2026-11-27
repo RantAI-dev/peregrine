@@ -28,6 +28,8 @@ default = []
 # only under `#[cfg(all(target_os = "macos", feature = "npu-coreml"))]`; N01 ships
 # the gate and a stub, N02 links the framework.
 npu-coreml = []
+# macOS Accelerate (cblas_sgemm), loaded with dlopen/dlsym — zero crate dependencies.
+npu-accelerate = []
 # AMD XDNA 2 (HX370) via XRT (Backend #2).
 npu-xdna = []
 # Reserved slots: no backend in N01, declared so `cargo hack --each-feature` covers them.

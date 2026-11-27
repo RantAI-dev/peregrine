@@ -17,3 +17,10 @@ re-prefill and no KV copy. No per-row dispatch, no per-token allocation in the e
 Linux, macOS and Windows can prove zero-copy handoff and CPU-decode parity before any vendor backend
 lands. The four `npu-*` features each compile to a loud `UnavailableOffload` placeholder until N02;
 no vendor runtime is linked in N01.
+
+`npu-accelerate` (macOS only, N03) adds `accelerate::AccelerateDevice`, a safe FP32 GEMM backend.
+It resolves `cblas_sgemm` from `Accelerate.framework` at runtime with `dlopen`/`dlsym`/`dlclose`
+from libSystem — no crate dependency, no link flag, and no code compiled into default builds.
+`sgemm(m, n, k, a, b_t, out)` computes `[M,K] × [N,K]^T → [M,N]` in Peregrine's row-major layout,
+validates every slice and dimension, and is checked against a scalar reference on M4. Measured
+numbers are in [docs/design/m4-sme2-accelerate-probe.md](../../docs/design/m4-sme2-accelerate-probe.md).
