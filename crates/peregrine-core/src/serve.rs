@@ -433,6 +433,9 @@ struct Slot {
     /// The cache belongs to the caller, not to the engine: a conversation lends
     /// it for its turn and takes it back when the turn ends.
     owned_cache: bool,
+    /// The prompt's prefilled beginning has been offered to the prefix store already, so a
+    /// later step of this slot does not offer the same snapshot again.
+    prefix_saved: bool,
     /// S4.9j: the slots this slot's state is copied into once it has forwarded the group's shared
     /// beginning (it leads a decision request's questions). Empty for an ordinary slot.
     fork_to: Vec<SlotId>,
@@ -1721,6 +1724,7 @@ impl Engine {
             decode_s: 0.0,
             pen,
             owned_cache: given,
+            prefix_saved: false,
             fork_to: Vec::new(),
             fork_at: forking.map_or(0, |f| f.at),
             fork_wait: forking.is_some_and(|f| f.wait),
@@ -2027,6 +2031,45 @@ impl Engine {
         let snap = s.kv.snapshot(n);
         debug_assert_eq!(snap.len(), tokens.len());
         self.prefixes.insert(tokens, snap);
+    }
+
+    /// Offer a slot's prefilled prompt to the prefix store at once, rather than waiting for the
+    /// slot to finish: a request admitted while this one is still decoding can then restore the
+    /// beginning instead of prefilling it again. The completion-time [`Self::keep_prefix`] still
+    /// runs unchanged and keeps the longer, decode-extended cache.
+    fn keep_prefill_prefix(&mut self, i: usize) {
+        if self.prefixes.budget() == 0 {
+            return;
+        }
+        let budget = self.prefixes.budget();
+        let (n, snap) = {
+            let s = &self.slots[i];
+            if s.prefix_saved || s.owned_cache || s.want.pooling().is_some() || !s.wants_tokens() {
+                return;
+            }
+            // A hybrid snapshot carries the recurrent state after its own length, and a forked
+            // group keeps its shared beginning once at the fork (S4.9j).
+            if s.kv.has_recurrent() && s.fork_at > 0 {
+                return;
+            }
+            if s.fed < s.prefill_len() {
+                return;
+            }
+            let n = s.fed.min(s.prompt.len()).min(s.kv.filled());
+            if n < crate::prefix::MIN_PREFIX {
+                return;
+            }
+            if self.prefixes.covers(&s.prompt[..n]) || s.kv.snapshot_bytes(n) > budget {
+                (n, None)
+            } else {
+                (n, Some(s.kv.snapshot(n)))
+            }
+        };
+        if let Some(snap) = snap {
+            self.prefixes
+                .insert(self.slots[i].prompt[..n].to_vec(), snap);
+        }
+        self.slots[i].prefix_saved = true;
     }
 
     /// S4.9j: copy a decision group's shared state from its leader into the question slots that wait
@@ -2527,17 +2570,22 @@ impl Engine {
         let mut pooled_out: Vec<Emission> = Vec::new();
         for (k, &(i, take, row0)) in pre.iter().enumerate() {
             let last = self.slots[i].prefill_len();
-            let s = &mut self.slots[i];
-            s.fed += take;
-            s.prefilled += take;
-            s.pos = s.fed;
-            s.prefill_s += elapsed * take as f64 / rows;
-            if s.wants_tokens() && s.ready() {
-                s.next = s.prompt[last];
-            }
-            if s.fed < s.prefill_len() {
+            let completed = {
+                let s = &mut self.slots[i];
+                s.fed += take;
+                s.prefilled += take;
+                s.pos = s.fed;
+                s.prefill_s += elapsed * take as f64 / rows;
+                if s.wants_tokens() && s.ready() {
+                    s.next = s.prompt[last];
+                }
+                s.fed >= s.prefill_len()
+            };
+            if !completed {
                 continue;
             }
+            self.keep_prefill_prefix(i);
+            let s = &mut self.slots[i];
             let vector = s.want.pooling().map(|pooling| {
                 let base = row0 * d_model;
                 s.pool_finish(
@@ -2686,16 +2734,23 @@ impl Engine {
         } else {
             None
         };
-        let s = &mut self.slots[i];
-        s.fed += take;
-        s.prefilled += take;
-        s.pos = s.fed;
-        s.prefill_s += secs;
-        if s.wants_tokens() && s.ready() {
-            s.next = s.prompt[last];
+        let completed = {
+            let s = &mut self.slots[i];
+            s.fed += take;
+            s.prefilled += take;
+            s.pos = s.fed;
+            s.prefill_s += secs;
+            if s.wants_tokens() && s.ready() {
+                s.next = s.prompt[last];
+            }
+            s.fed >= s.prefill_len()
+        };
+        if completed {
+            self.keep_prefill_prefix(i);
         }
         let mut out = Vec::new();
-        if s.fed >= s.prefill_len() {
+        if completed {
+            let s = &mut self.slots[i];
             let vector = pooling.map(|pooling| {
                 s.pool_finish(&self.state.hidden[..take * d_model], d_model, pooling)
             });

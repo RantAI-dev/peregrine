@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::Arc;
 
 use peregrine_core::kv::KvPrec;
@@ -156,6 +157,114 @@ fn a_shared_beginning_is_prefilled_once_for_everyone() {
         second,
         "a restored prefix changed the answer"
     );
+}
+
+/// Marker for the child process that exercises the `PEREGRINE_MIX=0` schedule: the engine
+/// reads that option once per process, so the two paths cannot share a test process.
+const CHILD: &str = "PEREGRINE_T04_CHILD";
+
+fn prefix_while_decoding_scenario() {
+    let Some(m) = model() else {
+        eprintln!("skipped: set PEREGRINE_MODEL");
+        return;
+    };
+    // A long shared opening (a system prompt) and a different question each. The first
+    // request keeps decoding long after its prompt is in the cache.
+    let opening: Vec<u32> = (0..96).map(|i| ((i * 13) % 900 + 11) as u32).collect();
+    let mut a = opening.clone();
+    a.push(5618);
+    let mut b = opening.clone();
+    b.push(6324);
+    let steps = 6;
+
+    let mut e = Engine::new(m.clone(), 3, 256, 2, KvPrec::F16, 1 << 26);
+    let aid = e.admit(a, cfg(40)).unwrap();
+    // Wait until A has begun to decode, not merely to prefill.
+    for _ in 0..64 {
+        if e.decode_steps > 0 {
+            break;
+        }
+        e.step();
+    }
+    assert!(e.decode_steps > 0, "A never began decoding");
+    let (entries, _, hits0, _) = e.prefix_stats();
+    assert!(
+        entries > 0,
+        "A's prompt was not checkpointed when its prefill completed"
+    );
+    assert!(e.active() == 1, "A finished before B arrived");
+
+    // B arrives while A is actively decoding. Its restore must happen now, not after A leaves.
+    let bid = e.admit(b.clone(), cfg(steps)).unwrap();
+    let (_, _, hits1, saved) = e.prefix_stats();
+    assert!(
+        hits1 > hits0,
+        "B did not restore a prefix while A was still decoding"
+    );
+    assert!(
+        saved as usize >= opening.len() - 1,
+        "B reused too few positions"
+    );
+    assert!(
+        e.active() == 2 && e.decode_steps > 0,
+        "A was not still decoding"
+    );
+
+    let mut got = Vec::new();
+    for _ in 0..128 {
+        if got.len() >= steps {
+            break;
+        }
+        for em in e.step() {
+            if em.slot == bid {
+                got.push(em.token);
+            }
+        }
+    }
+    assert_eq!(got.len(), steps, "B did not produce its tokens");
+
+    // The same request on a cold engine, with no prefix store at all, must say exactly the same.
+    let mut cold = Engine::new(m.clone(), 3, 256, 1, KvPrec::F16, 0);
+    let cid = cold.admit(b, cfg(steps)).unwrap();
+    let mut want = Vec::new();
+    while cold.active() > 0 {
+        for em in cold.step() {
+            if em.slot == cid {
+                want.push(em.token);
+            }
+        }
+    }
+    assert_eq!(got, want, "the early prefix changed B's greedy tokens");
+    assert_ne!(aid, bid);
+}
+
+/// The prompt prefix is shared with a request that arrives while the first is still decoding
+/// (T04): A's checkpoint exists before A finishes, B restores it at admission, and B's greedy
+/// tokens are bit-identical to a cold run. Both schedules are covered.
+#[test]
+fn prefix_is_reused_while_first_request_is_still_decoding() {
+    if std::env::var_os(CHILD).is_none() {
+        prefix_while_decoding_scenario();
+        let exe = std::env::current_exe().expect("the test executable");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "prefix_is_reused_while_first_request_is_still_decoding",
+                "--nocapture",
+            ])
+            .env("PEREGRINE_MIX", "0")
+            .env(CHILD, "1")
+            .status()
+            .expect("run the PEREGRINE_MIX=0 child");
+        assert!(status.success(), "the PEREGRINE_MIX=0 path failed");
+    } else {
+        assert_eq!(
+            std::env::var("PEREGRINE_MIX").as_deref(),
+            Ok("0"),
+            "the child must run the alternating schedule"
+        );
+        prefix_while_decoding_scenario();
+    }
 }
 
 #[test]
