@@ -79,6 +79,12 @@ pub const DEFAULT_MAX_SLOTS: usize = 4;
 /// chunk must not narrow the drafts.
 const SCRATCH_CHUNK: usize = 64;
 
+/// The longest deterministic constrained span one forward pass fast-forwards (T07).
+///
+/// Sixteen rows stay inside the engine's scratch and bound the work a single
+/// slot can book in one pass without holding the other users up for long.
+const FORCED_RUN_MAX: usize = 16;
+
 /// A long prompt is prefetched in larger pieces than a short one (`LONG_PROMPT_CHUNK`).
 ///
 /// The tuned chunk (16) is the best short-prompt setting: at 512 tokens a smaller chunk
@@ -479,6 +485,35 @@ impl SlotConstraint {
     fn mask(&mut self) -> TokenMask {
         self.vocab.allowed(&self.matcher, &self.ends)
     }
+
+    /// Up to `max_run` tokens the constraint currently forces, in order (T07).
+    ///
+    /// A state whose mask has exactly one bit gives the sampler no choice:
+    /// every draw from it is that token, greedy or not. The matcher is walked
+    /// on a **clone**, so a run that stops early (a choice, an end token, a
+    /// byte the grammar rejects) leaves the slot's own state exactly as it was;
+    /// `account` advances the real one as the tokens are emitted.
+    fn forced_run(&mut self, max_run: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(max_run.min(FORCED_RUN_MAX));
+        let mut next = self.matcher.clone();
+        for _ in 0..max_run.min(FORCED_RUN_MAX) {
+            let mask = self.vocab.allowed(&next, &self.ends);
+            let Some(tok) = mask.single() else {
+                break;
+            };
+            // An end token stops the turn: it is emitted by the sampler, never
+            // fed as the anchor of another forced row.
+            if self.ends.contains(&tok) {
+                break;
+            }
+            let bytes = self.vocab.token_bytes(tok);
+            if next.advance_bytes(bytes).is_err() {
+                break;
+            }
+            out.push(tok);
+        }
+        out
+    }
 }
 
 /// MTP speculation for a lone user; `PEREGRINE_MTP=0` turns it off.
@@ -610,6 +645,12 @@ pub struct Engine {
     /// marked so the matrix dispatch reads the Q4_K/Q6_K weights from the resident
     /// 8-bit form; generated rows, embeddings, rerank and decisions stay exact.
     fast_prompt: bool,
+    /// Constrained decoding's deterministic forced-token fast-forward (T07).
+    ///
+    /// On by default: a span of single-bit masks is fed in one multi-row pass.
+    /// The setter is for A/B tests that compare it against the original path;
+    /// neither path changes the tokens drawn.
+    constrain_fast_forward: bool,
     /// One flag per row of the pass being built: the engine's buffer, reused, so a
     /// marked pass allocates nothing (S5.4b).
     fast_rows: Vec<bool>,
@@ -971,6 +1012,7 @@ impl Engine {
             wide_chunk,
             pass_rows: budget_rows,
             fast_prompt: crate::options::get().fast_prompt,
+            constrain_fast_forward: true,
             fast_rows: Vec::new(),
             work_cache_bytes,
             prefixes: PrefixStore::new(prefix_cache_bytes),
@@ -1016,6 +1058,15 @@ impl Engine {
     /// exact kernels whatever this says.
     pub fn set_fast_prompt(&mut self, on: bool) {
         self.fast_prompt = on;
+    }
+
+    /// Turn constrained decoding's forced-token fast-forward on or off (T07).
+    ///
+    /// On by default. The off path is the original one-row-at-a-time sampler;
+    /// both paths emit the same tokens (the sampler has no choice when one bit
+    /// is set), which is what the A/B tests pin.
+    pub fn set_constrained_fast_forward(&mut self, on: bool) {
+        self.constrain_fast_forward = on;
     }
 
     /// The vocabulary mask tables, built on first use (one-time cost, then shared by every
@@ -2158,6 +2209,131 @@ impl Engine {
         )
     }
 
+    /// One pass over a deterministic constrained span (T07).
+    ///
+    /// When the matcher's current state allows exactly one token, the sampler
+    /// has no choice: greedy and `temperature > 0` both draw that token, and
+    /// the position-keyed RNG is not consulted. A run of those tokens can be
+    /// fed in one multi-row pass — row `i` feeds the token emitted by step
+    /// `i−1`, and the last row's logits are what would have produced the
+    /// run's last token. Every token is then accounted for with [`Self::account`],
+    /// exactly as a plain step would: positions, stop words, the UTF-8 stream,
+    /// the matcher, the counts and the *next* draw's `position_key(seed, turn,
+    /// pos + 1)` all advance by the same number of steps as without this pass.
+    ///
+    /// Only a lone, unconstrained-by-drafter, non-logprobs slot takes it; a
+    /// batched pass or a speculative one keeps the original path untouched.
+    fn forced_forward_step(&mut self) -> Option<Vec<Emission>> {
+        if !self.constrain_fast_forward || self.slots.len() != 1 {
+            return None;
+        }
+        let s = &self.slots[0];
+        if !s.ready() || s.drafter.is_some() || s.cfg.logprobs || s.constraint.is_none() {
+            return None;
+        }
+        let run = {
+            let c = self.slots[0]
+                .constraint
+                .as_mut()
+                .expect("the slot has a constraint");
+            c.forced_run(FORCED_RUN_MAX)
+        };
+        if run.len() < 2 {
+            return None;
+        }
+        let (pos, produced) = (self.slots[0].pos, self.slots[0].produced);
+        // The last emitted token must still have a budget and a cache position
+        // to be fed on the next step, or the request would finish here and the
+        // ordinary path would not have drawn the rows we are about to feed.
+        let budget = self.slots[0].cfg.max_tokens.saturating_sub(produced + 1);
+        let room = self.max_ctx.saturating_sub(pos).saturating_sub(2);
+        // Only one logits row is requested below (the last one), so the
+        // engine's logits scratch needs no more than the usual single row.
+        let n = run.len().min(budget).min(room);
+        if n < 2 {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let before = self.stats;
+        let anchor = self.slots[0].next;
+        // The rows fed are the previous emission and all but the last forced
+        // token; the last row's logits are the ones that would have produced
+        // the last forced token.
+        self.v_toks.clear();
+        self.v_pos.clear();
+        self.v_want.clear();
+        self.v_map.clear();
+        self.v_toks.push(anchor);
+        self.v_pos.push(pos);
+        for (i, &tok) in run.iter().take(n - 1).enumerate() {
+            self.v_toks.push(tok);
+            self.v_pos.push(pos + 1 + i);
+        }
+        self.v_want.push(n - 1);
+        self.v_map.extend(std::iter::repeat_n(0, n));
+        let pool = self.pool1.as_ref().unwrap_or(&self.pool);
+        self.state.want_hidden = false;
+        self.state.label_rows.clear();
+        self.state.label_ids.clear();
+        self.state.label_out.clear();
+        let r = {
+            let mut refs: Vec<Option<&mut KvCache>> =
+                self.slots.iter_mut().map(|s| Some(&mut s.kv)).collect();
+            let mut caches = [refs[0].take().expect("slot 0's cache")];
+            self.model.forward_rows(
+                &mut self.state,
+                &mut Caches::Mapped(&mut caches, &self.v_map),
+                pool,
+                &self.v_toks,
+                &self.v_pos,
+                &self.v_want,
+                &mut self.stats,
+            )
+        };
+        if let Err(e) = r {
+            let id = self.slots[0].id;
+            self.slots.clear();
+            return Some(vec![Emission {
+                slot: id,
+                token: 0,
+                text: String::new(),
+                logprob: 0.0,
+                finish: Some(Finish::Error(e)),
+                cost: None,
+                embedding: None,
+                label_logits: None,
+                head: None,
+            }]);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let share = secs / n as f64;
+        let mut out = Vec::with_capacity(n);
+        for (row, &tok) in run.iter().take(n).enumerate() {
+            let fed = if row == 0 { anchor } else { run[row - 1] };
+            out.push(self.account(0, row, fed, tok, 0.0, share));
+            if out.last().is_some_and(|e: &Emission| e.finish.is_some()) {
+                break;
+            }
+        }
+        self.reap(&out);
+        self.vcost.observe(n, secs);
+        self.decode_steps += 1;
+        self.decode_rows += out.len() as u64;
+        if self.park > 0 {
+            self.park -= 1;
+        }
+        self.steps += 1;
+        self.last_step = StepReport {
+            stats: self.stats.since(&before),
+            secs: t0.elapsed().as_secs_f64(),
+            rows: n,
+            tokens: out.len(),
+            drafted: 0,
+            accepted: 0,
+        };
+        Some(out)
+    }
+
     /// One scheduler iteration. Mixed (the default): one token for every ready user and, in the same weight pass,
     /// up to `PEREGRINE_PREFILL_CHUNK` prompt tokens of the users still being prefilled (Sarathi-Serve's stall-free batching:
     /// nobody's decode waits behind a prompt, and the pass reads the weights once for both). `PEREGRINE_MIX=0`
@@ -2169,6 +2345,9 @@ impl Engine {
         }
         if self.model.causality() == crate::arch::Causality::Bidirectional {
             return self.bidirectional_step();
+        }
+        if let Some(out) = self.forced_forward_step() {
+            return out;
         }
         if mixed() {
             return self.mixed_step();

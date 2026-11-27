@@ -1,9 +1,15 @@
 use std::process::Command;
 use std::sync::Arc;
 
+use peregrine_core::constrain::{Constraint, Schema};
+use peregrine_core::gguf::{Format, Gguf};
+use peregrine_core::json::Value as CoreValue;
 use peregrine_core::kv::KvPrec;
 use peregrine_core::model::Model;
 use peregrine_core::serve::{Engine, SlotCfg};
+
+mod support;
+use support::models::{write_dense, Dense};
 
 fn cfg(max_tokens: usize) -> SlotCfg {
     SlotCfg {
@@ -291,4 +297,61 @@ fn a_full_engine_refuses_and_a_cancelled_slot_frees_its_room() {
     // A prompt longer than the context is refused rather than truncated.
     let mut small = Engine::new(m.clone(), 2, 32, 1, KvPrec::F16, 0);
     assert!(small.admit(vec![7u32; 64], cfg(4)).is_err());
+}
+
+/// T07: a constrained reply whose schema admits only `"abc"` is a run of
+/// forced tokens. It must be the same tokens greedy and sampled, with and
+/// without the forced-token fast-forward. The pass count must drop.
+#[test]
+fn constrained_forced_run_fast_forward_is_bit_identical() {
+    let dir = std::env::temp_dir().join(format!(
+        "peregrine-constrain-fast-forward-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = write_dense(&dir, "qwen2", Format::F16, 71, Dense::default());
+    let m = Arc::new(Gguf::open(&path).and_then(peregrine_models::load).unwrap());
+
+    const SCHEMA: &str = r#"{"const":"abc"}"#;
+    let prompt: Vec<u32> = (0..20u32).map(|i| b'a' as u32 + i % 7).collect();
+    let run = |temp: f32, fast: bool| {
+        let mut e = Engine::new(m.clone(), 2, 128, 1, KvPrec::F16, 0);
+        e.set_constrained_fast_forward(fast);
+        let cfg = SlotCfg {
+            temperature: temp,
+            seed: 7,
+            max_tokens: 24,
+            stop: vec![257],
+            constraint: Some(Arc::new(Constraint::from_schema(Schema::new(
+                CoreValue::parse(SCHEMA).unwrap(),
+            )))),
+            ..SlotCfg::default()
+        };
+        e.admit(prompt.clone(), cfg).unwrap();
+        let mut ids = Vec::new();
+        while e.active() > 0 {
+            for em in e.step() {
+                ids.push(em.token);
+            }
+        }
+        (ids, e.decode_steps)
+    };
+
+    for temp in [0.0, 0.7] {
+        let (off, off_steps) = run(temp, false);
+        let (on, on_steps) = run(temp, true);
+        assert_eq!(
+            on, off,
+            "temperature {temp}: the fast-forward changed tokens"
+        );
+        assert!(
+            on_steps < off_steps,
+            "temperature {temp}: no pass was saved ({on_steps} vs {off_steps})"
+        );
+        // The schema's forced opening must be present in both paths.
+        assert_eq!(
+            &off[..5],
+            b"\"abc\"".iter().map(|&b| b as u32).collect::<Vec<_>>()
+        );
+    }
 }

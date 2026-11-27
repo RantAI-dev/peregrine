@@ -145,6 +145,31 @@ impl TokenMask {
         self.bits.iter().map(|w| w.count_ones() as usize).sum()
     }
 
+    /// The only allowed id when exactly one bit of the mask is set, else `None`.
+    ///
+    /// A single allowed token means the sampler has no choice to make: the
+    /// engine can feed that token without drawing a logits row for it. Words
+    /// are scanned in ascending order and a second set bit — including one in
+    /// the padding above `n_vocab` — makes the answer `None`, so the result
+    /// never depends on how the bits were built.
+    pub fn single(&self) -> Option<u32> {
+        let mut found: Option<u32> = None;
+        for (word, &bits) in self.bits.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            if found.is_some() || bits.count_ones() != 1 {
+                return None;
+            }
+            let id = (word * 64) as u32 + bits.trailing_zeros();
+            if id as usize >= self.n {
+                return None;
+            }
+            found = Some(id);
+        }
+        found
+    }
+
     fn insert_all(&mut self, other: &TokenMask) {
         for (a, b) in self.bits.iter_mut().zip(&other.bits) {
             *a |= *b;
@@ -1052,6 +1077,40 @@ mod tests {
 
     fn schema(text: &str) -> Schema {
         Schema::new(J::parse(text).unwrap())
+    }
+
+    #[test]
+    fn token_mask_single_detects_exact_one_bit() {
+        let n = 130usize;
+        let mut m = TokenMask::new(n);
+        assert_eq!(m.single(), None, "an empty mask has no single token");
+        for id in [0u32, 63, 64, 129] {
+            m.insert(id);
+            assert_eq!(m.single(), Some(id), "bit {id} is the only one set");
+            m.remove(id);
+            assert_eq!(m.single(), None);
+        }
+        m.insert(0);
+        m.insert(64);
+        assert_eq!(
+            m.single(),
+            None,
+            "two words with one bit each are not a single token"
+        );
+        m.remove(0);
+        m.insert(1);
+        assert_eq!(
+            m.single(),
+            None,
+            "two bits in one word are not a single token"
+        );
+        // A stray bit in the padding above n_vocab is never a token.
+        let mut padded = TokenMask::new(65);
+        padded.bits[1] |= 1u64 << 1; // id 65, with n = 65
+        assert_eq!(padded.single(), None);
+        padded.bits[1] = 0;
+        padded.bits[1] |= 1u64; // id 64, the last one in the vocabulary
+        assert_eq!(padded.single(), Some(64));
     }
 
     #[test]
