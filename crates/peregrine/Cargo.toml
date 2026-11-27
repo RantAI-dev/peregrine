@@ -125,11 +125,18 @@ mtp = [
     "peregrine-models/mtp",
 ]
 
+# Opt-in macOS Accelerate whole-chunk Llama prefill (N05, ADR 0009). OFF by
+# default: a default build neither compiles nor links `peregrine-npu` (ADR
+# 0002 / ADR 0003). The dependency is already a workspace member, so this
+# adds no crate to the lock file.
+npu-accelerate = ["dep:peregrine-npu"]
+
 [dependencies]
 peregrine-core = { workspace = true, default-features = false }
 peregrine-kernels = { workspace = true, default-features = false }
 peregrine-models = { workspace = true, default-features = false }
 peregrine-server = { workspace = true, optional = true }
+peregrine-npu = { workspace = true, optional = true, features = ["npu-accelerate"] }
 clap = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

@@ -463,6 +463,14 @@ impl Session {
         self.history.len()
     }
 
+    /// Attach an opt-in whole-chunk prefill backend to the conversation's
+    /// engine (ADR 0009). The engine defaults to none and the CPU path is
+    /// unchanged; this setter only exposes what `Engine::set_prefill_offload`
+    /// already does to a host that builds a `Session` instead of an `Engine`.
+    pub fn set_prefill_offload(&mut self, backend: Arc<dyn crate::offload::PrefillOffload>) {
+        self.engine.set_prefill_offload(backend);
+    }
+
     /// Resume an earlier conversation: the exchanges are replayed from an empty
     /// cache on the next turn (`plan_prompt` re-encodes the full transcript when
     /// nothing is started), so a reopened chat continues where it left off.

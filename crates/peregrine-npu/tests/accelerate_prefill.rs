@@ -187,6 +187,91 @@ fn accelerate_prefill_matches_cpu_hidden_and_decode_tokens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A synthetic Q8_0 Llama GGUF runs through the same `from_weights` load path
+/// as an F16 file: the quantised panels are dequantised once with the CPU
+/// engine's own reference decoder, so hidden/KV cosine and greedy tokens match.
+#[test]
+fn q8_0_quantized_weights_match_cpu_hidden_and_decode_tokens() {
+    let dir = tmpdir("q8-0");
+    let shape = models::Dense {
+        d_model: 256,
+        n_layer: 1,
+        n_head: 8,
+        n_head_kv: 4,
+        n_ff: 512,
+        ctx: MAX_CTX,
+        tied: false,
+    };
+    let path = models::write_dense(&dir, "llama", Format::Q8_0, 31_337, shape);
+    let model = peregrine_models::open(&path).expect("open synthetic llama Q8_0");
+    let backend = Arc::new(
+        AccelerateLlamaPrefill::from_weights(model.weights(), &model.cfg)
+            .expect("build Accelerate prefill backend from Q8_0 weights"),
+    );
+    assert_eq!(backend.name(), "accelerate-llama-prefill");
+
+    // The CPU engine multiplies Q8_0 weights against *int8-quantised*
+    // activations, while the Accelerate path uses exact f32 panels. The
+    // reference decoder makes the weights bit-identical; the remaining
+    // difference is the CPU's activation quantisation, so the gate here is
+    // the task's 0.9999 rather than the F16 path's 0.99999.
+    let cfg = model.cfg;
+    let ctx = PROMPT.len() + 2;
+    let mut kv_cpu = KvCache::new(
+        KvPrec::F16,
+        cfg.kv_layers(),
+        cfg.n_kv_head,
+        cfg.head_dim,
+        ctx,
+    );
+    let mut kv_acc = KvCache::new(
+        KvPrec::F16,
+        cfg.kv_layers(),
+        cfg.n_kv_head,
+        cfg.head_dim,
+        ctx,
+    );
+    let pool = Pool::new(THREADS);
+    let mut st = model.new_state(PROMPT.len(), 2, ctx, pool.width());
+    let mut stats = StepStats::default();
+    st.want_hidden = true;
+    model
+        .forward_marked(
+            &mut st,
+            &mut kv_cpu,
+            &pool,
+            &PROMPT,
+            0,
+            &[],
+            &[],
+            &mut stats,
+        )
+        .expect("CPU Q8_0 forward");
+    let mut hidden = vec![0.0f32; PROMPT.len() * cfg.d_model];
+    backend
+        .prefill_chunk(&PROMPT, 0, &mut kv_acc, Some(&mut hidden))
+        .expect("Accelerate Q8_0 prefill");
+    let sim = cosine(&st.hidden[..hidden.len()], &hidden);
+    println!("N05_Q8_0 hidden_cosine={sim:.12}");
+    assert!(sim >= 0.9999, "Q8_0 last_hidden cosine {sim} < 0.9999");
+
+    let (cpu, _) = decode_tokens(model.clone(), None, None);
+    let (offloaded, calls) = decode_tokens(model, Some(backend), None);
+    assert!(
+        calls >= 1,
+        "the engine never handed a Q8_0 chunk to the backend"
+    );
+    assert_eq!(
+        offloaded, cpu,
+        "Q8_0 offloaded prefill changed the decoded tokens"
+    );
+    assert!(
+        offloaded.iter().any(|&t| t != PROMPT[PROMPT.len() - 1]),
+        "the synthetic Q8_0 model produced no new tokens"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn chunked_continuation_prefill_keeps_token_parity() {
     let dir = tmpdir("chunked");
@@ -337,7 +422,7 @@ fn m4_end_to_end_prefill_ab() {
             let tok_s_cpu = prompt_len as f64 / cpu;
             let tok_s_acc = prompt_len as f64 / acc;
             println!(
-                "N04_AB prompt={prompt_len} cpu_threads={t} cpu_ttft_ms={:.3} \
+                "N05_AB prompt={prompt_len} cpu_threads={t} cpu_ttft_ms={:.3} \
                  cpu_tok_s={tok_s_cpu:.2} acc_ttft_ms={:.3} acc_tok_s={tok_s_acc:.2} \
                  speedup={:.3}x",
                 cpu * 1e3,

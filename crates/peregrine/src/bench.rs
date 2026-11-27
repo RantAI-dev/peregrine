@@ -80,6 +80,11 @@ pub fn run(args: &BenchArgs) -> Result<(), String> {
 
     let mut session = peregrine_models::session::open(&args.model, cfg)
         .map_err(|e| format!("cannot open session for {}: {e}", args.model.display()))?;
+    // N05: opt-in Accelerate whole-chunk prefill (no-op unless the feature is
+    // compiled in on macOS and --npu asks for accelerate/auto).
+    if let Some(backend) = crate::accelerate_prefill_backend(&session.model) {
+        session.set_prefill_offload(backend);
+    }
     if args.mtp {
         session.set_mtp(true);
     }

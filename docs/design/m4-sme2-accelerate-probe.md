@@ -271,3 +271,63 @@ cargo test --release -p peregrine-npu --features npu-accelerate \
 The benchmark writes its synthetic GGUF into a per-process temporary directory
 and removes it on exit; no file outside `crates/peregrine-npu/` and
 `docs/design/` was changed by N04.
+
+## 8. End-to-End Prefill A/B — N05 (Parallel Tiled Attention)
+
+N04's long prompt flattened to 1.06× CPU 8t because the score mask/softmax,
+RoPE, RMSNorm and SwiGLU were scalar loops on the engine's calling thread. N05
+keeps the same BLAS projections but parallelises the rest in 100 % safe Rust:
+
+- Each query head runs its own `Q_h · K_kv^T` → causal mask + softmax → `P_h ·
+  V_kv` chain on one of at most four `std::thread::scope` workers (the M4 has
+  four P-cores). `k_ctx`/`v_ctx` are decoded once per KV head and shared
+  read-only; workers only write disjoint output slices.
+- Scores are tiled at 256 query rows per head, so the `tile × pos_end` panel
+  stays L2-resident instead of allocating a `rows × gqa × pos_end` matrix.
+- Row-wise RMSNorm, RoPE and SwiGLU are sharded across row chunks once a chunk
+  reaches 64 rows; below that the sequential body avoids thread-start cost.
+
+Same shape, same three-run median TTFT, same 8-token CPU decode as section 7.
+The CPU cells were re-measured in the N05 run; the N04 cells are the section 7
+numbers kept for an apples-to-apples comparison on the same machine.
+
+| prompt | backend | TTFT (ms) | prompt tok/s | speedup vs CPU 1t | speedup vs CPU 8t |
+|---:|---|---:|---:|---:|---:|
+| 512  | CPU, 1 thread  | 1232.947 | 415.27  | 1.000× | — |
+| 512  | CPU, 4 threads | 350.800  | 1459.52 | 3.513× | — |
+| 512  | CPU, 8 threads | 281.305  | 1820.09 | 4.382× | 1.000× |
+| 512  | N04 Accelerate | 205.284  | 2494.11 | 6.001× | 1.371× |
+| 512  | N05 Accelerate | **178.376** | **2870.34** | **6.912×** | **1.577×** |
+| 2048 | CPU, 1 thread  | 5884.406 | 348.04  | 1.000× | — |
+| 2048 | CPU, 4 threads | 1810.971 | 1130.88 | 3.250× | — |
+| 2048 | CPU, 8 threads | 1426.530 | 1435.65 | 4.126× | 1.000× |
+| 2048 | N04 Accelerate | 1376.705 | 1487.61 | 4.286× | 1.036× |
+| 2048 | N05 Accelerate | **942.926** | **2171.96** | **6.241×** | **1.513×** |
+
+Accuracy gates on the benchmarked shape and the full prompt:
+
+| prompt | N05 `last_hidden` cosine vs CPU | N04 cosine | 8 decoded tokens |
+|---:|---:|---:|---|
+| 512  | 0.999999999872 | 0.999999999872 | identical (8/8) |
+| 2048 | 0.999999999954 | 0.999999999954 | identical (8/8) |
+
+**Reading of the numbers.** Parallel tiled attention removes the N04 long-prompt
+collapse: 2048 goes from 1487.61 to 2171.96 prompt tok/s (1.46× over N04) and
+from 1.04× to 1.51× against all eight logical CPUs. The short prompt also gains
+1.15× over N04 (2870.34 vs 2494.11 tok/s). The win is largest against one CPU
+thread (6.9× at 512, 6.2× at 2048). The result is bit-for-bit the same forward:
+hidden cosine and token parity are unchanged from N04 to the last printed digit,
+so the parallelism is a scheduling change only. The backend remains opt-in
+(`--npu accelerate`, feature `npu-accelerate`, wired into `peregrine run` and
+`peregrine bench` by N05) and off by default; it never changes the CPU path
+(ADR 0003). No `.golden` file was touched.
+
+```sh
+cargo test --release -p peregrine-npu --features npu-accelerate \
+  --test accelerate_prefill m4_end_to_end_prefill_ab -- --ignored --nocapture
+```
+
+The synthetic GGUF is written into a per-process temporary directory and
+removed on exit; no file outside `crates/peregrine-npu/`, `crates/peregrine/`,
+`crates/peregrine-core/`, `docs/design/` and the two Cargo manifests was changed
+by N05.

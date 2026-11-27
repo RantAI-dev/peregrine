@@ -1,12 +1,22 @@
-//! Whole-chunk Llama prefill on macOS Accelerate (N04, ADR 0009).
+//! Whole-chunk Llama prefill on macOS Accelerate (N04/N05, ADR 0009).
 //!
-//! `AccelerateLlamaPrefill` dequantises a dense Llama GGUF's F16/F32 matrices
-//! into contiguous f32 panels once, at construction. Every projection of every
+//! `AccelerateLlamaPrefill` dequantises a dense Llama GGUF's matrices into
+//! contiguous f32 panels once, at construction. F16/F32 and the common GGUF
+//! quantisations (Q8_0, Q4_K, Q5_0, Q5_K, Q6_K) go through the public
+//! `peregrine_core::quant::dequant_row` reference decoder, so the panels are
+//! bit-for-bit the weights the CPU engine reads. Every projection of every
 //! prefill chunk then goes through [`AccelerateDevice::sgemm_nt`] — one BLAS
 //! call for all the chunk's rows at once, with the GGUF `[out, in]` weight rows
 //! passed unchanged. The remainder of the forward (RMSNorm, RoPE, causal GQA,
 //! SwiGLU, residuals) is plain safe Rust following
 //! `peregrine-models/src/dense/mod.rs` and `peregrine-models/src/layer.rs`.
+//!
+//! N05 parallelises the parts N04 left on the calling thread: independent query
+//! heads run their score/softmax/value GEMMs on at most four `std::thread::scope`
+//! workers (each with an L2-sized `256 × positions` score tile), and the
+//! row-wise norms, RoPE and SwiGLU are sharded across row chunks once a chunk
+//! reaches [`PAR_ROWS`] rows. Every worker writes a disjoint slice, so no
+//! synchronisation or `unsafe` is needed here.
 //!
 //! There is no `unsafe` in this file: the only FFI boundary is
 //! [`crate::accelerate`], and K/V writes use `KvCache`'s safe public API. The
@@ -20,8 +30,19 @@ use peregrine_core::gguf::Format;
 use peregrine_core::kv::{KvCache, KvPrec};
 use peregrine_core::model::{Config, Model, Weights};
 use peregrine_core::offload::{PrefillOffload, NPU_BUCKETS};
+use peregrine_core::quant::dequant_row;
 use peregrine_core::vmath::{det_exp, sumsq_f64, swiglu};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The M4 has four P-cores. More scoped workers only add contention and make the
+/// score tiles compete for the same L2, so this is the hard cap (N05).
+const MAX_THREADS: usize = 4;
+/// Below this many rows, spawning scoped workers costs more than the row-wise
+/// work they save; the sequential body is used instead (N05).
+const PAR_ROWS: usize = 64;
+/// Query rows per attention tile. `tile × pos_end` f32 scores stay L2-resident
+/// instead of allocating a `rows × gqa × pos_end` matrix per head (N05).
+const ATTN_TILE_ROWS: usize = 256;
 
 /// One layer's dequantised matrices, in GGUF's `[out_dim, in_dim]` row order.
 struct Layer {
@@ -38,10 +59,11 @@ struct Layer {
 
 /// An opt-in whole-chunk prefill backend for dense Llama-family GGUF files.
 ///
-/// F16 and F32 weights are copied into f32 once here (never per chunk); other
-/// formats are refused at construction rather than silently approximated. The
-/// backend is `Send + Sync` because every call allocates its own scratch and
-/// only shares immutable weights plus a call counter.
+/// F16/F32 and the Q4/Q5/Q6/Q8 quantisations are copied into f32 once here
+/// (never per chunk); other formats are refused at construction rather than
+/// silently approximated. The backend is `Send + Sync` because every call
+/// allocates its own scratch and only shares immutable weights plus a call
+/// counter.
 pub struct AccelerateLlamaPrefill {
     cfg: Config,
     dev: AccelerateDevice,
@@ -62,6 +84,124 @@ impl std::fmt::Debug for AccelerateLlamaPrefill {
             .field("calls", &self.calls())
             .finish()
     }
+}
+
+/// Apply `f` to each row of `dst`, paired with the matching row of `src`.
+///
+/// `chunks_mut` yields disjoint `&mut` slices, so each group can be moved into
+/// its own scoped worker with no lock and no `unsafe`. Below [`PAR_ROWS`] rows
+/// the sequential loop avoids thread-start overhead.
+fn par_zip<T, U, F>(src: &[T], dst: &mut [U], src_chunk: usize, dst_chunk: usize, f: F)
+where
+    T: Sync,
+    U: Send,
+    F: Fn(&[T], &mut [U]) + Sync,
+{
+    let rows = dst.len() / dst_chunk;
+    if rows == 0 {
+        return;
+    }
+    if rows < PAR_ROWS {
+        for (s, d) in src.chunks(src_chunk).zip(dst.chunks_mut(dst_chunk)) {
+            f(s, d);
+        }
+        return;
+    }
+    let workers = rows.clamp(1, MAX_THREADS);
+    let group = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (s, d) in src
+            .chunks(group * src_chunk)
+            .zip(dst.chunks_mut(group * dst_chunk))
+        {
+            let f = &f;
+            scope.spawn(move || {
+                for (ss, dd) in s.chunks(src_chunk).zip(d.chunks_mut(dst_chunk)) {
+                    f(ss, dd);
+                }
+            });
+        }
+    });
+}
+
+/// RoPE Q and K in lockstep, one row per position. Both buffers are mutated
+/// through disjoint `chunks_mut` groups; the position comes from the row index.
+#[allow(clippy::too_many_arguments)]
+fn par_rope(
+    q: &mut [f32],
+    k: &mut [f32],
+    qd: usize,
+    kvd: usize,
+    table: &[f32],
+    n_head: usize,
+    n_kv_head: usize,
+    pos_start: usize,
+    hd: usize,
+    rope_dim: usize,
+    neox: bool,
+) {
+    let rows = q.len() / qd;
+    debug_assert_eq!(k.len() / kvd, rows);
+    if rows == 0 {
+        return;
+    }
+    if rows < PAR_ROWS {
+        for r in 0..rows {
+            let pos = pos_start + r;
+            rope(
+                table,
+                &mut q[r * qd..(r + 1) * qd],
+                n_head,
+                pos,
+                hd,
+                rope_dim,
+                neox,
+            );
+            rope(
+                table,
+                &mut k[r * kvd..(r + 1) * kvd],
+                n_kv_head,
+                pos,
+                hd,
+                rope_dim,
+                neox,
+            );
+        }
+        return;
+    }
+    let workers = rows.clamp(1, MAX_THREADS);
+    let group = rows.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut start = 0;
+        for (qg, kg) in q.chunks_mut(group * qd).zip(k.chunks_mut(group * kvd)) {
+            let s = start;
+            let n = qg.len() / qd;
+            scope.spawn(move || {
+                for r in 0..n {
+                    let pos = pos_start + s + r;
+                    rope(
+                        table,
+                        &mut qg[r * qd..(r + 1) * qd],
+                        n_head,
+                        pos,
+                        hd,
+                        rope_dim,
+                        neox,
+                    );
+                    rope(
+                        table,
+                        &mut kg[r * kvd..(r + 1) * kvd],
+                        n_kv_head,
+                        pos,
+                        hd,
+                        rope_dim,
+                        neox,
+                    );
+                }
+            });
+            start += n;
+        }
+    });
 }
 
 impl AccelerateLlamaPrefill {
@@ -158,6 +298,121 @@ impl AccelerateLlamaPrefill {
         for ((o, &xi), &wi) in out.iter_mut().zip(x).zip(weight) {
             *o = xi * inv * wi;
         }
+    }
+
+    /// Causal GQA attention, one query head per task.
+    ///
+    /// `k_ctx` / `v_ctx` are already-decoded `[positions, head_dim]` panels,
+    /// immutable for the duration of the workers. Each head gets its own L2-
+    /// sized score tile; its result is returned as `(head, row_start, values)`
+    /// and copied into the caller's disjoint slice once all workers join.
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &self,
+        q: &[f32],
+        k_ctx: &[Vec<f32>],
+        v_ctx: &[Vec<f32>],
+        attn_out: &mut [f32],
+        rows: usize,
+        pos_start: usize,
+        pos_end: usize,
+    ) -> Result<(), String> {
+        let cfg = &self.cfg;
+        let (hd, qd) = (cfg.head_dim, cfg.q_dim());
+        let gqa = cfg.gqa();
+        let n_head = cfg.n_head;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let dev = &self.dev;
+
+        let workers = n_head.clamp(1, MAX_THREADS);
+        let heads_per_worker = n_head.div_ceil(workers);
+        let mut pieces: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(n_head);
+
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(workers);
+            let mut h0 = 0;
+            while h0 < n_head {
+                let h1 = (h0 + heads_per_worker).min(n_head);
+                let (q, k_ctx, v_ctx, dev) = (q, k_ctx, v_ctx, dev);
+                handles.push(scope.spawn(
+                    move || -> Result<Vec<(usize, usize, Vec<f32>)>, String> {
+                        let mut out = Vec::new();
+                        let mut q_tile = vec![0.0f32; ATTN_TILE_ROWS * hd];
+                        let mut scores = vec![0.0f32; ATTN_TILE_ROWS * pos_end];
+                        let mut attn_tile = vec![0.0f32; ATTN_TILE_ROWS * hd];
+                        for h in h0..h1 {
+                            let kh = h / gqa;
+                            let (kc, vc) = (&k_ctx[kh], &v_ctx[kh]);
+                            let mut row0 = 0;
+                            while row0 < rows {
+                                let nr = ATTN_TILE_ROWS.min(rows - row0);
+                                for r in 0..nr {
+                                    let src = (row0 + r) * qd + h * hd;
+                                    q_tile[r * hd..(r + 1) * hd].copy_from_slice(&q[src..src + hd]);
+                                }
+                                dev.sgemm_nt(
+                                    nr,
+                                    pos_end,
+                                    hd,
+                                    &q_tile[..nr * hd],
+                                    kc,
+                                    &mut scores[..nr * pos_end],
+                                )?;
+                                for m in 0..nr {
+                                    let s = &mut scores[m * pos_end..(m + 1) * pos_end];
+                                    let visible = pos_start + row0 + m;
+                                    let mut max = f32::NEG_INFINITY;
+                                    for sp in s.iter_mut().take(visible + 1) {
+                                        *sp *= scale;
+                                        max = max.max(*sp);
+                                    }
+                                    let mut denom = 0.0f64;
+                                    for &sp in s.iter().take(visible + 1) {
+                                        denom += det_exp(sp - max) as f64;
+                                    }
+                                    let inv = 1.0 / denom;
+                                    for (p, sp) in s.iter_mut().enumerate() {
+                                        *sp = if p <= visible {
+                                            (det_exp(*sp - max) as f64 * inv) as f32
+                                        } else {
+                                            0.0
+                                        };
+                                    }
+                                }
+                                dev.sgemm_nn(
+                                    nr,
+                                    hd,
+                                    pos_end,
+                                    &scores[..nr * pos_end],
+                                    vc,
+                                    &mut attn_tile[..nr * hd],
+                                )?;
+                                out.push((h, row0, attn_tile[..nr * hd].to_vec()));
+                                row0 += nr;
+                            }
+                        }
+                        Ok(out)
+                    },
+                ));
+                h0 = h1;
+            }
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| "accelerate prefill: attention worker panicked".to_string())??;
+                pieces.extend(part);
+            }
+            Ok(())
+        })?;
+
+        for (h, row0, values) in pieces {
+            let nr = values.len() / hd;
+            for r in 0..nr {
+                let dst = (row0 + r) * qd + h * hd;
+                attn_out[dst..dst + hd].copy_from_slice(&values[r * hd..(r + 1) * hd]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -257,15 +512,10 @@ impl PrefillOffload for AccelerateLlamaPrefill {
         let mut attn_out = vec![0.0f32; rows * qd];
         let mut gate = vec![0.0f32; rows * ff];
         let mut up = vec![0.0f32; rows * ff];
-        let mut k_ctx = vec![0.0f32; pos_end * hd];
-        let mut v_ctx = vec![0.0f32; pos_end * hd];
-        let gqa = cfg.gqa();
-        let mg = rows * gqa;
-        let mut q_group = vec![0.0f32; mg * hd];
-        // Scores and weights are the same buffer: one row per (chunk row,
-        // query head in this GQA group), one column per cached position.
-        let mut scores = vec![0.0f32; mg * pos_end];
-        let mut attn_group = vec![0.0f32; mg * hd];
+        // One decoded `[positions, head_dim]` panel per KV head, shared
+        // read-only by the attention workers (N05).
+        let mut k_ctx = vec![vec![0.0f32; pos_end * hd]; cfg.n_kv_head];
+        let mut v_ctx = vec![vec![0.0f32; pos_end * hd]; cfg.n_kv_head];
 
         // Embedding: ggml's `token_embd` row, with no scale (Llama's
         // `build_inp_embd` applies none).
@@ -274,16 +524,11 @@ impl PrefillOffload for AccelerateLlamaPrefill {
             x[row * d..(row + 1) * d].copy_from_slice(&self.embd[src..src + d]);
         }
 
-        let scale = 1.0 / (hd as f32).sqrt();
         for (li, l) in self.layers.iter().enumerate() {
             // ---- attention pre-norm ----
-            for row in 0..rows {
-                self.norm_row(
-                    &l.attn_norm,
-                    &x[row * d..(row + 1) * d],
-                    &mut xb[row * d..(row + 1) * d],
-                );
-            }
+            par_zip(&x, &mut xb, d, d, |sx, dx| {
+                self.norm_row(&l.attn_norm, sx, dx)
+            });
 
             // ---- Q/K/V: one sgemm_nt each, all rows at once ----
             self.dev.sgemm_nt(rows, qd, d, &xb, &l.wq, &mut q)?;
@@ -291,27 +536,19 @@ impl PrefillOffload for AccelerateLlamaPrefill {
             self.dev.sgemm_nt(rows, kvd, d, &xb, &l.wv, &mut v)?;
 
             // ---- RoPE on Q and K, Llama's classic adjacent pairs ----
-            for row in 0..rows {
-                let pos = pos_start + row;
-                rope(
-                    &self.rope_table,
-                    &mut q[row * qd..(row + 1) * qd],
-                    cfg.n_head,
-                    pos,
-                    hd,
-                    cfg.rope_dim,
-                    cfg.rope_neox,
-                );
-                rope(
-                    &self.rope_table,
-                    &mut k[row * kvd..(row + 1) * kvd],
-                    cfg.n_kv_head,
-                    pos,
-                    hd,
-                    cfg.rope_dim,
-                    cfg.rope_neox,
-                );
-            }
+            par_rope(
+                &mut q,
+                &mut k,
+                qd,
+                kvd,
+                &self.rope_table,
+                cfg.n_head,
+                cfg.n_kv_head,
+                pos_start,
+                hd,
+                cfg.rope_dim,
+                cfg.rope_neox,
+            );
 
             // ---- write this chunk's K/V straight into the engine's cache ----
             for row in 0..rows {
@@ -324,105 +561,54 @@ impl PrefillOffload for AccelerateLlamaPrefill {
             kv.advance(pos_end);
 
             // ---- causal attention, including the already-filled prefix ----
-            // The keys and values that were just written are readable now,
-            // so a row can attend to every earlier row of this same chunk.
+            // The keys and values that were just written are readable now.
+            // Decode each KV head once, then let the query heads work in
+            // parallel on tiled score panels (N05).
             for kh in 0..cfg.n_kv_head {
-                kv.decode_block(true, li, kh, 0, pos_end, &mut k_ctx);
-                kv.decode_block(false, li, kh, 0, pos_end, &mut v_ctx);
-                // The g query heads sharing this KV head are one matrix:
-                // Q_group · K_ctx^T (sgemm_nt) then weights · V_ctx (sgemm_nn).
-                for row in 0..rows {
-                    for g in 0..gqa {
-                        let h = kh * gqa + g;
-                        q_group[(row * gqa + g) * hd..(row * gqa + g + 1) * hd]
-                            .copy_from_slice(&q[row * qd + h * hd..row * qd + (h + 1) * hd]);
-                    }
-                }
-                self.dev
-                    .sgemm_nt(mg, pos_end, hd, &q_group, &k_ctx, &mut scores)?;
-                for m in 0..mg {
-                    let s = &mut scores[m * pos_end..(m + 1) * pos_end];
-                    let visible = pos_start + m / gqa; // last position this row may read
-                    let mut max = f32::NEG_INFINITY;
-                    for sp in s.iter_mut().take(visible + 1) {
-                        *sp *= scale;
-                        max = max.max(*sp);
-                    }
-                    let mut denom = 0.0f64;
-                    for &sp in s.iter().take(visible + 1) {
-                        denom += det_exp(sp - max) as f64;
-                    }
-                    let inv = 1.0 / denom;
-                    for (p, sp) in s.iter_mut().enumerate() {
-                        *sp = if p <= visible {
-                            (det_exp(*sp - max) as f64 * inv) as f32
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-                // V is cached as `[positions, head_dim]`, i.e. `[K, N]`, so
-                // the value mix is the NoTrans sibling (`sgemm_nn`). The
-                // score GEMM above uses `sgemm_nt` because keys are `[N, K]`.
-                self.dev
-                    .sgemm_nn(mg, hd, pos_end, &scores, &v_ctx, &mut attn_group)?;
-                for row in 0..rows {
-                    for g in 0..gqa {
-                        let h = kh * gqa + g;
-                        attn_out[row * qd + h * hd..row * qd + (h + 1) * hd].copy_from_slice(
-                            &attn_group[(row * gqa + g) * hd..(row * gqa + g + 1) * hd],
-                        );
-                    }
-                }
+                kv.decode_block(true, li, kh, 0, pos_end, &mut k_ctx[kh]);
+                kv.decode_block(false, li, kh, 0, pos_end, &mut v_ctx[kh]);
             }
+            self.attention(&q, &k_ctx, &v_ctx, &mut attn_out, rows, pos_start, pos_end)?;
 
             // ---- output projection and the attention residual ----
             self.dev.sgemm_nt(rows, d, qd, &attn_out, &l.wo, &mut xb2)?;
-            for (xi, &xo) in x.iter_mut().zip(&xb2) {
-                *xi += xo;
-            }
+            par_zip(&xb2, &mut x, d, d, |s, dst| {
+                for (a, &b) in dst.iter_mut().zip(s) {
+                    *a += b;
+                }
+            });
 
             // ---- feed-forward: ffn_norm → gate/up → SwiGLU → down → residual ----
-            for row in 0..rows {
-                self.norm_row(
-                    &l.ffn_norm,
-                    &x[row * d..(row + 1) * d],
-                    &mut xb[row * d..(row + 1) * d],
-                );
-            }
+            par_zip(&x, &mut xb, d, d, |sx, dx| {
+                self.norm_row(&l.ffn_norm, sx, dx)
+            });
             self.dev.sgemm_nt(rows, ff, d, &xb, &l.gate, &mut gate)?;
             self.dev.sgemm_nt(rows, ff, d, &xb, &l.up, &mut up)?;
-            for row in 0..rows {
-                swiglu(
-                    &mut gate[row * ff..(row + 1) * ff],
-                    &up[row * ff..(row + 1) * ff],
-                );
-            }
+            par_zip(&up, &mut gate, ff, ff, |u, g| swiglu(g, u));
             self.dev.sgemm_nt(rows, d, ff, &gate, &l.down, &mut xb2)?;
-            for (xi, &xo) in x.iter_mut().zip(&xb2) {
-                *xi += xo;
-            }
+            par_zip(&xb2, &mut x, d, d, |s, dst| {
+                for (a, &b) in dst.iter_mut().zip(s) {
+                    *a += b;
+                }
+            });
         }
 
         // `last_hidden` is llama.cpp's `result_norm`: the post-`output_norm`
         // rows, one per token, in position order. This is what
         // `layer::write_hidden` writes when the engine asks for hidden states.
         if let Some(out) = out_last_hidden {
-            for row in 0..rows {
-                self.norm_row(
-                    &self.out_norm,
-                    &x[row * d..(row + 1) * d],
-                    &mut out[row * d..(row + 1) * d],
-                );
-            }
+            par_zip(&x, out, d, d, |sx, dx| {
+                self.norm_row(&self.out_norm, sx, dx)
+            });
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
 
-/// Copy a `[in_dim, out_dim]` GGUF matrix into f32 panel order. The bytes are
-/// read once, here; no FFI and no per-chunk conversion.
+/// Copy one GGUF matrix into f32 panel order. F32/F16 are read once here; the
+/// common quantisations use the public reference dequantiser so the panels are
+/// bit-for-bit the CPU engine's reconstruction. No FFI and no per-chunk work.
 fn matrix(w: &Weights, name: &str, in_dim: usize, out_dim: usize) -> Result<Vec<f32>, String> {
     let t = w.tensor(name)?;
     if t.dims.len() != 2 || t.dims[0] as usize != in_dim || t.dims[1] as usize != out_dim {
@@ -465,8 +651,11 @@ fn matrix(w: &Weights, name: &str, in_dim: usize, out_dim: usize) -> Result<Vec<
                 })
                 .collect())
         }
+        fmt if fmt.is_supported() && !matches!(fmt, Format::F32 | Format::F16) => {
+            dequant_panels(fmt, bytes, in_dim, out_dim, name)
+        }
         other => Err(format!(
-            "accelerate prefill: {name} is {}, only F16/F32 are supported",
+            "accelerate prefill: {name} is {}, only F16/F32 and Q8_0/Q4_K/Q5_0/Q5_K/Q6_K are supported",
             other.label()
         )),
     }
@@ -512,9 +701,57 @@ fn vector(w: &Weights, name: &str, n: usize) -> Result<Vec<f32>, String> {
                 })
                 .collect())
         }
+        fmt if fmt.is_supported() && !matches!(fmt, Format::F32 | Format::F16) => {
+            // A quantised vector is one row of `n` weights.
+            dequant_panels(fmt, bytes, n, 1, name)
+        }
         other => Err(format!(
-            "accelerate prefill: {name} is {}, only F16/F32 are supported",
+            "accelerate prefill: {name} is {}, only F16/F32 and Q8_0/Q4_K/Q5_0/Q5_K/Q6_K are supported",
             other.label()
         )),
     }
+}
+
+/// Reference-dequantise `rows` rows of `cols` weights each into f32, using the
+/// same `dequant_row` the CPU engine uses as its oracle. `dequant_row` rejects
+/// formats whose feature is compiled out by panicking, so the caller checks
+/// `Format::is_supported` first; a non-block-aligned row is refused here.
+fn dequant_panels(
+    fmt: Format,
+    bytes: &[u8],
+    cols: usize,
+    rows: usize,
+    name: &str,
+) -> Result<Vec<f32>, String> {
+    if !matches!(
+        fmt,
+        Format::Q8_0 | Format::Q4_K | Format::Q5_0 | Format::Q6_K | Format::Q5_K
+    ) {
+        return Err(format!(
+            "accelerate prefill: {name} is {}, only Q8_0/Q4_K/Q5_0/Q5_K/Q6_K quantisation is supported",
+            fmt.label()
+        ));
+    }
+    if cols == 0 || !cols.is_multiple_of(fmt.block()) {
+        return Err(format!(
+            "accelerate prefill: {name} has {cols} columns, not a multiple of {}",
+            fmt.block()
+        ));
+    }
+    let rb = peregrine_core::quant::row_bytes(fmt, cols);
+    let need = rows
+        .checked_mul(rb)
+        .ok_or_else(|| format!("accelerate prefill: {name} byte size overflow"))?;
+    if bytes.len() < need {
+        return Err(format!(
+            "accelerate prefill: {name} is too short for {rows} quantised rows ({need} bytes)"
+        ));
+    }
+    let mut out = vec![0.0f32; cols * rows];
+    for r in 0..rows {
+        let src = &bytes[r * rb..(r + 1) * rb];
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        dequant_row(fmt, src, dst);
+    }
+    Ok(out)
 }

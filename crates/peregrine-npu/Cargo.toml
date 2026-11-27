@@ -15,7 +15,10 @@ publish = false
 # `peregrine-server`. Its single dependency is the inbound use of `peregrine-core`
 # for the `KvCache` layout contract — no NPU SDK, no crates.io addition. ADR 0009.
 [dependencies]
-peregrine-core = { workspace = true, default-features = false }
+# The N05 load path dequantises Q8_0 / Q4_K / Q5_0 / Q5_K / Q6_K panels once
+# through `peregrine_core::quant::dequant_row`; those reference decoders live
+# behind these two feature flags. No new crate is added (ADR 0002).
+peregrine-core = { workspace = true, default-features = false, features = ["fmt-legacy", "fmt-kquant"] }
 
 # Dev-only: the handoff test loads a synthetic F16 Llama so the whole path runs
 # in CI with no model file and no runtime dependency in the shipped crate.

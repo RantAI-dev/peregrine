@@ -594,6 +594,7 @@ dependencies = [
  "peregrine-core",
  "peregrine-kernels",
  "peregrine-models",
+ "peregrine-npu",
  "peregrine-server",
  "serde_json",
  "tokio",
