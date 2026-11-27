@@ -32,6 +32,11 @@ pub const MAX_BATCH: usize = 512;
 /// past it. With the option off the split is exactly today's.
 pub const DEFAULT_BATCH: usize = 128;
 
+/// Largest number of matrices a fused `matmul_group` accepts. The decode MoE path hands it every
+/// selected expert's gate and up projection in one call (`2 * k`, at most 32), so all of them
+/// share a single fork–join. `linear_group` keeps its own smaller, four-slot limit.
+pub const MAX_GROUP_JOBS: usize = 32;
+
 /// whether matmul rows are handed out in chunks from a counter (default) or in equal shares
 /// (`PEREGRINE_DYNAMIC=0`, the static partition).
 fn dynamic_rows() -> bool {
@@ -288,9 +293,13 @@ fn matmul_block(
     // starts and ends on one.
     let mk = MatKernels::get();
     let act_ptq1 = acts[0].ptq1;
-    // At most 4 matrices per group (q/k/v, gate/up): a fixed array, no allocation per call.
-    assert!(jobs.len() <= 4, "a matmul group has at most 4 matrices");
-    let mut paths = [MatPath::PerRow; 4];
+    // A fixed array of paths, no allocation per call: up to `MAX_GROUP_JOBS` matrices (the MoE
+    // decode path fuses every selected expert's gate and up into one group).
+    assert!(
+        jobs.len() <= MAX_GROUP_JOBS,
+        "a matmul group has at most {MAX_GROUP_JOBS} matrices"
+    );
+    let mut paths = [MatPath::PerRow; MAX_GROUP_JOBS];
     for (p, j) in paths.iter_mut().zip(jobs) {
         *p = mk.path(
             panel_fmt(j.w),
@@ -786,9 +795,9 @@ fn fp_group(
     let store = w.fp();
     // Units per job, the running base of each job's units, and the block size each
     // job's units were laid out with (the accounting below reads the same numbers).
-    let mut bases = [0usize; 4];
-    let mut per_of = [0usize; 4];
-    let mut bs_of = [0usize; 4];
+    let mut bases = [0usize; MAX_GROUP_JOBS];
+    let mut per_of = [0usize; MAX_GROUP_JOBS];
+    let mut bs_of = [0usize; MAX_GROUP_JOBS];
     let mut total = 0usize;
     for (ji, j) in jobs.iter().enumerate() {
         bases[ji] = total;
