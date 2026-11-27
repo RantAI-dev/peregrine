@@ -6182,11 +6182,28 @@ mod tests {
         );
         match mk.q8k_body() {
             Some("AVX-512") => {
-                assert!(q4 && q6 && !q5, "AVX-512's set changed (S5.4f must not)");
-                assert_eq!(
-                    mk.q8k_formats(),
-                    [crate::format::Format::Q4_K, crate::format::Format::Q6_K].as_slice()
-                );
+                assert!(q4 && q6, "AVX-512's Q4_K/Q6_K set changed");
+                #[cfg(feature = "fmt-legacy")]
+                {
+                    assert!(q5, "X01: the form beats the exact Q5_0 kernel on this tier");
+                    assert_eq!(
+                        mk.q8k_formats(),
+                        [
+                            crate::format::Format::Q4_K,
+                            crate::format::Format::Q6_K,
+                            crate::format::Format::Q5_0,
+                        ]
+                        .as_slice()
+                    );
+                }
+                #[cfg(not(feature = "fmt-legacy"))]
+                {
+                    assert!(!q5, "Q5_0 has no form when fmt-legacy is off");
+                    assert_eq!(
+                        mk.q8k_formats(),
+                        [crate::format::Format::Q4_K, crate::format::Format::Q6_K].as_slice()
+                    );
+                }
             }
             Some("AVX2") => {
                 assert!(!q4, "Q4_K's exact kernel is faster than the form on AVX2");
