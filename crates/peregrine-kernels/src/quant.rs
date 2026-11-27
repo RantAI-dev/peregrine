@@ -222,6 +222,60 @@ impl QuantAct {
         self.k_layout = on;
     }
 
+    /// Copy another activation's bytes into this one, reusing the buffers' capacity.
+    ///
+    /// Every vector is cleared and extended rather than replaced, so a destination created with
+    /// [`QuantAct::with_capacity`] never allocates here. This lets the MoE block quantise its input
+    /// rows once and hand an exact copy of the bytes to each expert that selected them.
+    pub fn copy_from(&mut self, src: &QuantAct) {
+        self.n = src.n;
+        self.prompt = src.prompt;
+        self.q.clear();
+        self.q.extend_from_slice(&src.q);
+        self.d.clear();
+        self.d.extend_from_slice(&src.d);
+        self.sums.clear();
+        self.sums.extend_from_slice(&src.sums);
+        self.sums16.clear();
+        self.sums16.extend_from_slice(&src.sums16);
+        self.lane_sums.clear();
+        self.lane_sums.extend_from_slice(&src.lane_sums);
+        self.qk.clear();
+        self.qk.extend_from_slice(&src.qk);
+        self.dk.clear();
+        self.dk.extend_from_slice(&src.dk);
+        self.bsums.clear();
+        self.bsums.extend_from_slice(&src.bsums);
+        self.ternary = src.ternary;
+        self.tq.clear();
+        self.tq.extend_from_slice(&src.tq);
+        self.tp.clear();
+        self.tp.extend_from_slice(&src.tp);
+        self.td.clear();
+        self.td.extend_from_slice(&src.td);
+        self.tls.clear();
+        self.tls.extend_from_slice(&src.tls);
+        self.tb_span = src.tb_span;
+        self.tb.clear();
+        self.tb.extend_from_slice(&src.tb);
+        self.tbd.clear();
+        self.tbd.extend_from_slice(&src.tbd);
+        self.tbn.clear();
+        self.tbn.extend_from_slice(&src.tbn);
+        self.ptq1 = src.ptq1;
+        self.t1a.clear();
+        self.t1a.extend_from_slice(&src.t1a);
+        self.t1init.clear();
+        self.t1init.extend_from_slice(&src.t1init);
+        self.t1sc.clear();
+        self.t1sc.extend_from_slice(&src.t1sc);
+        self.xf.clear();
+        self.xf.extend_from_slice(&src.xf);
+        self.keep_f32 = src.keep_f32;
+        self.quantize = src.quantize;
+        self.k_layout = src.k_layout;
+    }
+
     // the per-128 ternary layout. Same rounding as the 32-block path (round half away from zero,
     // clamp to ±127), so the vector quantiser and this one agree code for code.
     pub fn fill_ternary(&mut self, x: &[f32]) {
@@ -2216,6 +2270,70 @@ mod tests {
         let mut q = QuantAct::with_capacity(n);
         q.fill(&x);
         (x, q)
+    }
+
+    /// A copied activation is exactly the activation a `fill` produced, field for field.
+    ///
+    /// Both `keep_f32` settings are covered (the f32 copy is present or absent), and the
+    /// ternary/PTQ flags are given non-default values so the test proves `copy_from` carries
+    /// every field, not just the ones `fill` writes. This is what makes the MoE block's
+    /// "quantise once, copy per expert" reuse bit-identical to filling each expert's row.
+    #[test]
+    fn quant_act_copy_from_matches_fill() {
+        let n = 256usize;
+        let (x, _) = acts(n, 0x0bad_f00d);
+        for keep_f32 in [false, true] {
+            let mut src = QuantAct::with_capacity(n);
+            src.keep_f32 = keep_f32;
+            src.fill(&x);
+            src.ternary = true;
+            src.ptq1 = true;
+            src.tb_span = 32;
+            src.tbd.extend_from_slice(&[1.0, 2.0]);
+            src.tbn.extend_from_slice(&[3, 4]);
+            src.t1a.extend_from_slice(&[5, 6]);
+            src.t1init.extend_from_slice(&[7, 8]);
+            src.t1sc.extend_from_slice(&[9.0, 10.0]);
+            src.prompt = true;
+            src.quantize = false;
+            src.k_layout = false;
+
+            // The destination starts with the opposite flags: they must all be overwritten.
+            let mut dst = QuantAct::with_capacity(n);
+            dst.keep_f32 = !keep_f32;
+            dst.prompt = false;
+            dst.quantize = true;
+            dst.k_layout = true;
+            dst.copy_from(&src);
+
+            assert_eq!(dst.n, src.n, "n");
+            assert_eq!(dst.q, src.q, "q");
+            assert_eq!(dst.d, src.d, "d");
+            assert_eq!(dst.sums, src.sums, "sums");
+            assert_eq!(dst.sums16, src.sums16, "sums16");
+            assert_eq!(dst.lane_sums, src.lane_sums, "lane_sums");
+            assert_eq!(dst.qk, src.qk, "qk");
+            assert_eq!(dst.dk, src.dk, "dk");
+            assert_eq!(dst.bsums, src.bsums, "bsums");
+            assert_eq!(dst.ternary, src.ternary, "ternary");
+            assert_eq!(dst.tq, src.tq, "tq");
+            assert_eq!(dst.tp, src.tp, "tp");
+            assert_eq!(dst.td, src.td, "td");
+            assert_eq!(dst.tls, src.tls, "tls");
+            assert_eq!(dst.tb_span, src.tb_span, "tb_span");
+            assert_eq!(dst.tb, src.tb, "tb");
+            assert_eq!(dst.tbd, src.tbd, "tbd");
+            assert_eq!(dst.tbn, src.tbn, "tbn");
+            assert_eq!(dst.ptq1, src.ptq1, "ptq1");
+            assert_eq!(dst.t1a, src.t1a, "t1a");
+            assert_eq!(dst.t1init, src.t1init, "t1init");
+            assert_eq!(dst.t1sc, src.t1sc, "t1sc");
+            assert_eq!(dst.xf, src.xf, "xf");
+            assert_eq!(dst.keep_f32, src.keep_f32, "keep_f32");
+            assert_eq!(dst.prompt, src.prompt, "prompt");
+            assert_eq!(dst.quantize, src.quantize, "quantize");
+            assert_eq!(dst.k_layout, src.k_layout, "k_layout");
+        }
     }
 
     /// The central invariant of this file: the fused kernel must equal the reference

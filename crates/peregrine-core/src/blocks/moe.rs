@@ -421,8 +421,6 @@ pub struct MoeScratch {
     group_off: Vec<u32>,
     /// The cursor each expert's group is filled at: `n_expert` entries.
     group_at: Vec<u32>,
-    /// The gathered rows of one expert's group: `[nb][d_model]`.
-    gathered: Vec<f32>,
     /// One expert's gate and up projections: `[nb][n_ff]`. The SwiGLU takes the gate in place,
     /// so the buffer ends up holding the feed-forward's intermediate.
     gate: Vec<f32>,
@@ -432,9 +430,12 @@ pub struct MoeScratch {
     /// Every row's expert outputs, in slot order: `[nb][n_used][d_model]`. The weighted sum reads
     /// them in that order, so the result cannot depend on the order the experts ran in.
     slots: Vec<f32>,
-    /// The quantised activations: the rows (width `d_model`) and the expert intermediates
-    /// (width `n_ff`).
+    /// The input rows quantised once (width `d_model`), shared by the router and every expert.
+    in_acts: Vec<QuantAct>,
+    /// The gathered group's activations (width `d_model`): a copy of the selected rows'
+    /// `in_acts`, so an expert's matmul reads one contiguous group.
     acts: Vec<QuantAct>,
+    /// The expert intermediates (width `n_ff`).
     acts_ffn: Vec<QuantAct>,
     /// The interleaved k-quant activation (S3.4). The experts' matrices are
     /// three-dimensional and are not repacked, so this stays empty: it is here
@@ -459,11 +460,11 @@ impl MoeScratch {
             group_slot: vec![0; nb * n_used],
             group_off: vec![0; n_expert + 1],
             group_at: vec![0; n_expert],
-            gathered: vec![0.0; nb * d_model],
             gate: vec![0.0; nb * n_ff],
             up: vec![0.0; nb * n_ff],
             down: vec![0.0; nb * d_model],
             slots: vec![0.0; nb * n_used * d_model],
+            in_acts: (0..nb).map(|_| QuantAct::with_capacity(d_model)).collect(),
             acts: (0..nb).map(|_| QuantAct::with_capacity(d_model)).collect(),
             acts_ffn: (0..nb).map(|_| QuantAct::with_capacity(n_ff)).collect(),
             kq: peregrine_kernels::kq::KqActs::default(),
@@ -474,7 +475,12 @@ impl MoeScratch {
 impl MoeScratch {
     /// Keep each activation row's f32 values for F32/F16/BF16 expert matrices (see `QuantAct::keep_f32`).
     pub fn set_keep_f32(&mut self, on: bool) {
-        for a in self.acts.iter_mut().chain(self.acts_ffn.iter_mut()) {
+        for a in self
+            .in_acts
+            .iter_mut()
+            .chain(self.acts.iter_mut())
+            .chain(self.acts_ffn.iter_mut())
+        {
             a.keep_f32 = on;
         }
     }
@@ -537,9 +543,10 @@ pub fn moe_ffn(
         "a row cannot use more experts than there are"
     );
 
-    // 1. the router. The rows are quantised once, as they are for every other matmul.
+    // 1. the router. The input rows are quantised once here; every expert reuses the same
+    //    bytes instead of re-running `fill` for each of its selected rows.
     for b in 0..nb {
-        scratch.acts[b].fill(&x[b * d_model..(b + 1) * d_model]);
+        scratch.in_acts[b].fill(&x[b * d_model..(b + 1) * d_model]);
     }
     {
         let jobs = [MatJob {
@@ -547,7 +554,15 @@ pub fn moe_ffn(
             out: OutPtr::new(&mut scratch.router),
             rows: None,
         }];
-        matmul_group(w, &jobs, &scratch.acts[..nb], nb, pool, st, &mut scratch.kq);
+        matmul_group(
+            w,
+            &jobs,
+            &scratch.in_acts[..nb],
+            nb,
+            pool,
+            st,
+            &mut scratch.kq,
+        );
     }
 
     // 1b. the router's bias, one value per expert (`src/llama-graph.cpp:2271`).
@@ -613,16 +628,19 @@ pub fn moe_ffn(
         if g == 0 {
             continue;
         }
-        // Gather the group's rows. The copy is exact, so a row's activation is the same
-        // whatever group it lands in.
-        for j in 0..g {
-            let b = scratch.group[a + j] as usize;
-            scratch.gathered[j * d_model..(j + 1) * d_model]
-                .copy_from_slice(&x[b * d_model..(b + 1) * d_model]);
-        }
-        for j in 0..g {
-            scratch.acts[j].fill(&scratch.gathered[j * d_model..(j + 1) * d_model]);
-        }
+        // The group's activations are the input rows' quantisations from step 1. When the
+        // group is the whole batch in slot order (the common `nb == 1` case), they are
+        // already in place and no copy is needed. Otherwise copy the quantised bytes into
+        // the group buffer, which is exact and allocates nothing.
+        let acts = if g == nb && (0..g).all(|j| scratch.group[a + j] as usize == j) {
+            &scratch.in_acts[..g]
+        } else {
+            for j in 0..g {
+                let b = scratch.group[a + j] as usize;
+                scratch.acts[j].copy_from(&scratch.in_acts[b]);
+            }
+            &scratch.acts[..g]
+        };
         // The gate and up projections, sharing one activation. A GELU expert has no
         // gate: one matrix per expert, and the activation applies to its output.
         if mw.gate.is_empty() {
@@ -631,7 +649,7 @@ pub fn moe_ffn(
                 out: OutPtr::new(&mut scratch.up),
                 rows: None,
             }];
-            matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            matmul_group(w, &jobs, acts, g, pool, st, &mut scratch.kq);
         } else {
             let jobs = [
                 MatJob {
@@ -645,7 +663,7 @@ pub fn moe_ffn(
                     rows: None,
                 },
             ];
-            matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            matmul_group(w, &jobs, acts, g, pool, st, &mut scratch.kq);
         }
         // The experts' biases on the gate and the up projections
         // (`src/llama-graph.cpp:2441-2444, 2457-2460`): the bias of the expert the
@@ -1395,5 +1413,59 @@ mod tests {
         let one = run(&tiny, &x, nb, k, 1);
         let four = run(&tiny, &x, nb, k, 4);
         assert_eq!(one, four, "the thread count changed the answer");
+    }
+
+    /// The two activation-reuse paths must agree bit for bit: `nb == 8` groups rows that share
+    /// experts (the group buffer gets a copy of each row's quantised input), while `nb == 1`
+    /// takes the zero-copy in-place path. Both must match the rows run one at a time.
+    #[test]
+    #[cfg(feature = "fmt-legacy")]
+    fn shared_and_disjoint_expert_groups_stay_bit_identical() {
+        let mut rng = Rng::new(0x2468_ace0);
+        let (d_model, n_ff, n_expert, k) = (64usize, 32usize, 4usize, 2usize);
+        let tiny = Tiny::build(&mut rng, d_model, n_ff, n_expert);
+        let nb = 8;
+        let x = rows(&mut rng, nb, d_model, n_expert);
+        let batched = run(&tiny, &x, nb, k, 4);
+
+        // Make sure the batch really mixes shared and disjoint experts, or the grouped-copy
+        // path would not be exercised.
+        let pool = Pool::new(1);
+        let mut scratch = MoeScratch::new(nb, n_expert, k, d_model, n_ff);
+        let mut out = vec![0.0f32; nb * d_model];
+        let mut st = StepStats::default();
+        moe_ffn(
+            &tiny.w,
+            &tiny.weights(k),
+            &x,
+            &mut out,
+            nb,
+            &mut scratch,
+            &pool,
+            &mut st,
+        );
+        assert_eq!(out, batched, "the thread count changed the batch answer");
+        let mut routings = std::collections::HashSet::new();
+        for b in 0..nb {
+            routings.insert(scratch.ids[b * k..(b + 1) * k].to_vec());
+        }
+        assert!(routings.len() > 1, "every row routed the same way");
+        assert!(
+            (0..n_expert).any(|e| {
+                let g = scratch.group_off[e + 1] as usize - scratch.group_off[e] as usize;
+                g > 1
+            }),
+            "no two rows shared an expert: the grouped-copy path was not used"
+        );
+
+        // `nb == 8` (grouped copy) and `nb == 1` (zero-copy in place) both match single rows.
+        for b in 0..nb {
+            let alone = run(&tiny, &x[b * d_model..(b + 1) * d_model], 1, k, 4);
+            assert_eq!(
+                alone,
+                batched[b * d_model..(b + 1) * d_model].to_vec(),
+                "row {b} changed with the batch"
+            );
+        }
     }
 }
