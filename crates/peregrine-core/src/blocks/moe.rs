@@ -323,8 +323,10 @@ fn gelu_rows(
 ///
 /// The expert's weights must be a whole number of blocks, or the view would not start on a block
 /// boundary; a file that fails this is refused (the caller turns the error into a load failure).
-/// The view is never repacked into the tile store: the LittleBit sidecar must not touch the expert
-/// tensors.
+/// A family that takes the expert packs ([`crate::arch::Family::packs_experts`], or a test that
+/// forces them) stores the whole bank in the k-quant / float packs; the bank carries its first
+/// expert's offset, and each view computes its own from it (T05). The LittleBit sidecar never
+/// touches the expert tensors.
 pub fn expert_view(t: &TensorInfo, e: usize) -> Result<TensorInfo, String> {
     if t.dims.len() != 3 {
         return Err(format!(
@@ -357,6 +359,10 @@ pub fn expert_view(t: &TensorInfo, e: usize) -> Result<TensorInfo, String> {
         let stride = peregrine_kernels::fpack::packed_len(kind, rows as usize, cols as usize);
         base + e * stride
     });
+    // The bank's `kq_off` is its first expert's offset; one expert's tiles are a
+    // whole number of tile groups, so the stride is exact and expert e's tiles can
+    // never overlap expert e-1's (T05).
+    let kq = t.kq_off.map(|base| base + e * crate::kq::expert_len(t));
     Ok(TensorInfo {
         name: format!("{}[{e}]", t.name),
         dims: vec![cols, rows],
@@ -364,7 +370,7 @@ pub fn expert_view(t: &TensorInfo, e: usize) -> Result<TensorInfo, String> {
         offset: t.offset + e as u64 * bytes,
         tile_off: None,
         q8_off: None,
-        kq_off: None,
+        kq_off: kq,
         fp_off: fp,
         fp_kind: t.fp_kind,
     })
