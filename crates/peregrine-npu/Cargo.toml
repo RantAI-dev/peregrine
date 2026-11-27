@@ -1,0 +1,33 @@
+[package]
+name = "peregrine-npu"
+description = "Optional hardware-agnostic NPU offload backends for Peregrine (Apple ANE/CoreML, AMD XDNA 2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+# ADR 0002: the hot path stays dependency-free. This crate is optional, is not a
+# default workspace member, and is wired only into the `peregrine` facade and
+# `peregrine-server`. Its single dependency is the inbound use of `peregrine-core`
+# for the `KvCache` layout contract — no NPU SDK, no crates.io addition. ADR 0009.
+[dependencies]
+peregrine-core = { workspace = true, default-features = false }
+
+[features]
+default = []
+# Apple Neural Engine via CoreML / BNNS. macOS system frameworks are considered
+# only under `#[cfg(all(target_os = "macos", feature = "npu-coreml"))]`; N01 ships
+# the gate and a stub, N02 links the framework.
+npu-coreml = []
+# AMD XDNA 2 (HX370) via XRT (Backend #2).
+npu-xdna = []
+# Reserved slots: no backend in N01, declared so `cargo hack --each-feature` covers them.
+npu-openvino = []
+npu-qnn = []
+
+[lints]
+workspace = true

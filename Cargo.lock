@@ -629,6 +629,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "peregrine-npu"
+version = "0.3.0"
+dependencies = [
+ "peregrine-core",
+]
+
+[[package]]
 name = "peregrine-server"
 version = "0.3.0"
 dependencies = [
