@@ -215,3 +215,59 @@ clang -O3 -arch arm64 -march=armv9-a+sme2 -o /tmp/m4_sme2_bench /tmp/m4_sme2_ben
 /tmp/m4_sme2_bench
 rm -f /tmp/m4_sme2_bench /tmp/m4_sme2_bench.c /tmp/m4_sme2_bench.log
 ```
+
+## 7. End-to-End Prefill A/B (N04)
+
+`AccelerateLlamaPrefill` dequantises a synthetic dense Llama F16 file once at
+construction, then runs Q/K/V/O, gate/up/down and both attention GEMMs through
+`AccelerateDevice::sgemm_nt` / `sgemm_nn` (one call for the whole chunk). The
+model shape is `d_model = 1024, n_layers = 8, n_heads = 16, n_kv_heads = 4,
+n_ff = 2816`, written at test time by the shared synthetic GGUF builder. The
+engine prefills with its normal chunking (64 rows with no other slot decoding);
+CPU decode of 8 tokens follows the same K/V cache in every cell.
+
+TTFT is measured from `Engine::admit` to the first emitted token, i.e. all the
+prefill chunks plus the first decode step; prompt tok/s = `prompt_len / TTFT`.
+Three runs per cell, median reported. The Accelerate column is a single
+`Arc<AccelerateLlamaPrefill>` attached to a 4-thread engine; BLAS itself is
+called from the engine's calling thread.
+
+| prompt | backend | TTFT (ms) | prompt tok/s | speedup vs CPU 1t |
+|---:|---|---:|---:|---:|
+| 512  | CPU, 1 thread  | 1232.001 | 415.58  | 1.000× |
+| 512  | CPU, 4 threads | 389.578  | 1314.24 | 3.162× |
+| 512  | CPU, 8 threads | 290.979  | 1759.58 | 4.233× |
+| 512  | Accelerate (AMX/SME2) | **205.284** | **2494.11** | **6.001×** |
+| 2048 | CPU, 1 thread  | 5900.036 | 347.12  | 1.000× |
+| 2048 | CPU, 4 threads | 1908.405 | 1073.15 | 3.091× |
+| 2048 | CPU, 8 threads | 1457.031 | 1405.60 | 4.050× |
+| 2048 | Accelerate (AMX/SME2) | **1376.705** | **1487.61** | **4.286×** |
+
+Accuracy gates on the same benchmarked shape and the full prompt:
+
+| prompt | `last_hidden` cosine vs CPU | 8 decoded tokens |
+|---:|---:|---|
+| 512  | 0.999999999872 | identical |
+| 2048 | 0.999999999954 | identical |
+
+`last_hidden` is the post-`output_norm` (`result_norm`) row per token, compared
+against `Model::forward_marked` with `want_hidden = true`; K/V bytes written
+into the shared cache are compared in the small-shape integration test. The
+8-token CPU decode after the offloaded prefill is bit-identical to CPU-only
+prefill in both cells.
+
+**Reading of the numbers.** The win is largest against one CPU thread (6.0× at
+512, 4.3× at 2048). Against all eight logical CPUs the long prompt is close to
+parity (1.06×), because the GEMMs are large enough for Peregrine's quantized
+workers while Accelerate pays for f32 panels and a scalar softmax/rope path.
+The backend is still opt-in (`PEREGRINE_NPU=accelerate`, feature
+`npu-accelerate`) and off by default; it never changes the CPU path (ADR 0003).
+
+```sh
+cargo test --release -p peregrine-npu --features npu-accelerate \
+  --test accelerate_prefill -- --ignored --nocapture
+```
+
+The benchmark writes its synthetic GGUF into a per-process temporary directory
+and removes it on exit; no file outside `crates/peregrine-npu/` and
+`docs/design/` was changed by N04.

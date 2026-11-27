@@ -38,6 +38,8 @@ pub enum NpuChoice {
     CoreMl,
     /// AMD XDNA 2 via XRT.
     Xdna,
+    /// macOS Accelerate (AMX/SME2 through `Accelerate.framework`).
+    Accelerate,
     /// Intel OpenVINO (reserved slot).
     OpenVino,
     /// Qualcomm QNN (reserved slot).
@@ -52,6 +54,7 @@ impl NpuChoice {
             NpuChoice::Auto => "auto",
             NpuChoice::CoreMl => "coreml",
             NpuChoice::Xdna => "xdna",
+            NpuChoice::Accelerate => "accelerate",
             NpuChoice::OpenVino => "openvino",
             NpuChoice::Qnn => "qnn",
         }
@@ -64,6 +67,7 @@ impl NpuChoice {
             "auto" | "1" | "true" => Some(NpuChoice::Auto),
             "coreml" | "ane" => Some(NpuChoice::CoreMl),
             "xdna" => Some(NpuChoice::Xdna),
+            "accelerate" | "amx" => Some(NpuChoice::Accelerate),
             "openvino" => Some(NpuChoice::OpenVino),
             "qnn" => Some(NpuChoice::Qnn),
             _ => None,
@@ -1124,6 +1128,7 @@ mod tests {
             ("auto", NpuChoice::Auto),
             ("coreml", NpuChoice::CoreMl),
             ("xdna", NpuChoice::Xdna),
+            ("accelerate", NpuChoice::Accelerate),
             ("openvino", NpuChoice::OpenVino),
             ("qnn", NpuChoice::Qnn),
         ] {

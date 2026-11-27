@@ -57,6 +57,15 @@ pub struct AccelerateDevice {
     sgemm: SgemmFn,
 }
 
+// SAFETY: `dlopen` returns a process-wide handle to a system framework. It is
+// never mutated after `open`, is closed exactly once in `Drop`, and
+// `cblas_sgemm` is re-entrant: two threads may call it concurrently with
+// disjoint buffers. Sharing `&AccelerateDevice` therefore needs no lock.
+unsafe impl Send for AccelerateDevice {}
+// SAFETY: as `Send`; the handle and function pointer are immutable after open
+// and every call writes only the caller's exclusively borrowed output slice.
+unsafe impl Sync for AccelerateDevice {}
+
 impl AccelerateDevice {
     /// Load `Accelerate.framework` and resolve `cblas_sgemm`.
     ///
@@ -92,13 +101,16 @@ impl AccelerateDevice {
         Ok(Self { handle, sgemm })
     }
 
-    /// Compute `out = a * b_t^T` in row-major FP32 Peregrine layout:
-    /// `a` is `[M, K]`, `b_t` is `[N, K]`, `out` is `[M, N]`.
+    /// Compute `C[M, N] = A[M, K] · B[N, K]^T` in row-major FP32 Peregrine
+    /// layout: `a` is `[M, K]`, `b_t` is `[N, K]`, `out` is `[M, N]`.
     ///
-    /// This is `cblas_sgemm(RowMajor, NoTrans, Trans, M, N, K, 1, A, K, B, K,
+    /// This is the shape a GGUF weight matrix has: its bytes are stored as
+    /// `[out_dim, in_dim]`, so a projection is `x · W^T` with `W` passed
+    /// unchanged — no transposing or copying of weights at the FFI boundary.
+    /// It is `cblas_sgemm(RowMajor, NoTrans, Trans, M, N, K, 1, A, K, B, K,
     /// 0, C, N)`. Slices may be longer than the required prefixes; a short
     /// slice or a non-`i32` dimension is rejected as an `Err`, never panics.
-    pub fn sgemm(
+    pub fn sgemm_nt(
         &self,
         m: usize,
         n: usize,
@@ -163,6 +175,97 @@ impl AccelerateDevice {
             );
         }
         Ok(())
+    }
+
+    /// Compute `C[M, N] = A[M, K] · B[K, N]` in row-major FP32 layout: `a` is
+    /// `[M, K]`, `b` is `[K, N]`, `out` is `[M, N]`.
+    ///
+    /// This is `cblas_sgemm(RowMajor, NoTrans, NoTrans, M, N, K, 1, A, K, B,
+    /// N, 0, C, N)`. It is the companion of [`Self::sgemm_nt`] for operands
+    /// that are already in natural `[rows, cols]` order — e.g. an attention
+    /// weight matrix `[positions, head_dim]` multiplying softmax weights.
+    /// All dimensions and slice lengths are checked before the FFI call.
+    pub fn sgemm_nn(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let need_a = m
+            .checked_mul(k)
+            .ok_or("accelerate sgemm_nn: M*K overflow")?;
+        let need_b = k
+            .checked_mul(n)
+            .ok_or("accelerate sgemm_nn: K*N overflow")?;
+        let need_c = m
+            .checked_mul(n)
+            .ok_or("accelerate sgemm_nn: M*N overflow")?;
+        if a.len() < need_a {
+            return Err(format!(
+                "accelerate sgemm_nn: A needs {need_a} f32, got {}",
+                a.len()
+            ));
+        }
+        if b.len() < need_b {
+            return Err(format!(
+                "accelerate sgemm_nn: B needs {need_b} f32, got {}",
+                b.len()
+            ));
+        }
+        if out.len() < need_c {
+            return Err(format!(
+                "accelerate sgemm_nn: C needs {need_c} f32, got {}",
+                out.len()
+            ));
+        }
+        let mi = i32::try_from(m).map_err(|_| format!("accelerate sgemm_nn: M={m} exceeds i32"))?;
+        let ni = i32::try_from(n).map_err(|_| format!("accelerate sgemm_nn: N={n} exceeds i32"))?;
+        let ki = i32::try_from(k).map_err(|_| format!("accelerate sgemm_nn: K={k} exceeds i32"))?;
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+
+        // SAFETY: `a`, `b` and `out` were checked to hold the exact prefixes
+        // CBLAS reads/writes. Row-major `[M,K] × [K,N]` is `NoTrans` for both
+        // operands, with `lda=K`, `ldb=N` and `ldc=N`; `out` is exclusively
+        // borrowed here, so the C write cannot alias either input.
+        unsafe {
+            (self.sgemm)(
+                CBLAS_ROW_MAJOR,
+                CBLAS_NO_TRANS,
+                CBLAS_NO_TRANS,
+                mi,
+                ni,
+                ki,
+                1.0,
+                a.as_ptr(),
+                ki,
+                b.as_ptr(),
+                ni,
+                0.0,
+                out.as_mut_ptr(),
+                ni,
+            );
+        }
+        Ok(())
+    }
+
+    /// The N03 spelling of [`Self::sgemm_nt`], kept as an alias so callers of
+    /// the original matrix backend need no change (N04).
+    #[inline]
+    pub fn sgemm(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f32],
+        b_t: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        self.sgemm_nt(m, n, k, a, b_t, out)
     }
 }
 

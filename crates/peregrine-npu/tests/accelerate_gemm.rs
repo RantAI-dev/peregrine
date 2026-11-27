@@ -91,6 +91,83 @@ fn sgemm_matches_scalar_reference() {
 }
 
 #[test]
+fn sgemm_nt_matches_scalar_reference_including_unaligned_shapes() {
+    let dev = AccelerateDevice::open().expect("Accelerate.framework must be present on macOS");
+    // The GGUF projection shape: A is [M, K] rows, B is [N, K] weight rows,
+    // and the output is [M, N]. The odd shapes exercise the no-tail path that
+    // a multiple-of-16 shape would never take.
+    for (m, k, n) in [
+        (3, 7, 19),
+        (17, 64, 96),
+        (33, 17, 65),
+        (8, 129, 31),
+        (128, 257, 513),
+    ] {
+        let data = sample(0xacce1, m * k + n * k);
+        let a = &data[..m * k];
+        let b = &data[m * k..m * k + n * k];
+        let want = reference(m, n, k, a, b);
+        let mut got = vec![0.0f32; m * n];
+        dev.sgemm_nt(m, n, k, a, b, &mut got)
+            .unwrap_or_else(|e| panic!("sgemm_nt({m}, {n}, {k}): {e}"));
+        let (max_abs, cosine) = compare(&want, &got);
+        assert!(
+            max_abs < 1e-3,
+            "M={m} K={k} N={n}: max_abs_err {max_abs} >= 1e-3"
+        );
+        assert!(
+            cosine >= 0.999_999,
+            "M={m} K={k} N={n}: cosine {cosine} < 0.999999"
+        );
+        println!(
+            "sgemm_nt M={m:<4} K={k:<4} N={n:<4} max_abs_err={max_abs:.3e} cosine={cosine:.12}"
+        );
+    }
+}
+
+#[test]
+fn sgemm_nn_matches_scalar_reference() {
+    let dev = AccelerateDevice::open().expect("Accelerate.framework must be present on macOS");
+    for (m, k, n) in [(4, 4, 32), (17, 64, 33), (64, 129, 31)] {
+        let a = sample(0xaa11, m * k);
+        let b = sample(0xbb22, k * n);
+        let mut want = vec![0.0f32; m * n];
+        for row in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f32;
+                for d in 0..k {
+                    acc += a[row * k + d] * b[d * n + col];
+                }
+                want[row * n + col] = acc;
+            }
+        }
+        let mut got = vec![0.0f32; m * n];
+        dev.sgemm_nn(m, n, k, &a, &b, &mut got)
+            .unwrap_or_else(|e| panic!("sgemm_nn({m}, {n}, {k}): {e}"));
+        let (max_abs, cosine) = compare(&want, &got);
+        assert!(max_abs < 1e-3, "M={m} K={k} N={n}: max_abs_err {max_abs}");
+        assert!(cosine >= 0.999_999, "M={m} K={k} N={n}: cosine {cosine}");
+    }
+}
+
+#[test]
+fn sgemm_nt_rejects_bad_inputs_without_panicking() {
+    let dev = AccelerateDevice::open().expect("Accelerate.framework must be present on macOS");
+    let a = vec![0.5f32; 8 * 16];
+    let b = vec![0.25f32; 4 * 16];
+    let mut out = vec![0.0f32; 8 * 4];
+    assert!(dev
+        .sgemm_nt(8, 4, 16, &a[..a.len() - 1], &b, &mut out)
+        .is_err());
+    assert!(dev
+        .sgemm_nt(8, 4, 16, &a, &b[..b.len() - 1], &mut out)
+        .is_err());
+    let short_c = out.len() - 1;
+    assert!(dev.sgemm_nt(8, 4, 16, &a, &b, &mut out[..short_c]).is_err());
+    assert!(dev.sgemm_nt(usize::MAX, 4, 16, &a, &b, &mut out).is_err());
+}
+
+#[test]
 fn sgemm_rejects_bad_inputs_without_panicking() {
     let dev = AccelerateDevice::open().expect("Accelerate.framework must be present on macOS");
     let (m, n, k) = (8usize, 4usize, 16usize);

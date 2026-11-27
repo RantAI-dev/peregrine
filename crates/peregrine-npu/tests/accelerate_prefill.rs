@@ -1,0 +1,350 @@
+//! End-to-end Accelerate Llama prefill (N04): exact K/V handoff, post-norm
+//! hidden parity, and 100 % CPU-decoded token parity with no model file.
+//!
+//! Gated on macOS + `npu-accelerate`; the synthetic F16 GGUFs are written at
+//! test time and removed afterwards, so CI leaves no temporary files.
+
+#![cfg(all(target_os = "macos", feature = "npu-accelerate"))]
+#![allow(dead_code)] // the shared support builders expose more than this test uses
+
+#[path = "../../peregrine-models/tests/support/models.rs"]
+mod models;
+#[path = "../../peregrine-models/tests/support/vocab.rs"]
+mod vocab;
+#[path = "../../peregrine-models/tests/support/weights.rs"]
+mod weights;
+#[path = "../../peregrine-models/tests/support/writer.rs"]
+mod writer;
+
+use peregrine_core::gguf::Format;
+use peregrine_core::kv::{KvCache, KvPrec};
+use peregrine_core::model::{Model, StepStats};
+use peregrine_core::offload::PrefillOffload;
+use peregrine_core::pool::Pool;
+use peregrine_core::serve::{Engine, SlotCfg};
+use peregrine_npu::AccelerateLlamaPrefill;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+const THREADS: usize = 2;
+const MAX_CTX: usize = 128;
+const TOKENS: usize = 8;
+const PROMPT: [u32; 12] = [11, 3, 42, 7, 199, 256, 88, 120, 5, 64, 31, 2];
+
+fn tmpdir(test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("peregrine-npu-accel-{}-{test}", std::process::id()));
+    // A test that panics before its final cleanup must not leave a synthetic
+    // GGUF behind for the next run (or for the developer's temp directory).
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn slot_cfg() -> SlotCfg {
+    SlotCfg {
+        max_tokens: TOKENS,
+        ..SlotCfg::default()
+    }
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        dot += x as f64 * y as f64;
+        na += x as f64 * x as f64;
+        nb += y as f64 * y as f64;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+/// Prefill the prompt (offloaded or on CPU), then decode `TOKENS` tokens on CPU.
+/// Returns the token ids and the number of chunks the backend actually served.
+fn decode_tokens(
+    model: Arc<Model>,
+    backend: Option<Arc<AccelerateLlamaPrefill>>,
+    chunk: Option<usize>,
+) -> (Vec<u32>, usize) {
+    let mut e = match chunk {
+        Some(n) => Engine::new_with_chunk(model, THREADS, MAX_CTX, 1, KvPrec::F16, 0, n),
+        None => Engine::new(model, THREADS, MAX_CTX, 1, KvPrec::F16, 0),
+    };
+    assert_eq!(e.prefill_offload_name(), None);
+    if let Some(b) = &backend {
+        e.set_prefill_offload(b.clone());
+        assert_eq!(e.prefill_offload_name(), Some("accelerate-llama-prefill"));
+    }
+    e.admit(PROMPT.to_vec(), slot_cfg()).unwrap();
+    let mut tokens = Vec::with_capacity(TOKENS);
+    while e.active() > 0 && tokens.len() < TOKENS {
+        for em in e.step() {
+            tokens.push(em.token);
+        }
+    }
+    assert_eq!(
+        tokens.len(),
+        TOKENS,
+        "the slot stopped before {TOKENS} tokens"
+    );
+    let calls = backend.as_ref().map_or(0, |b| b.calls());
+    (tokens, calls)
+}
+
+/// Compare the backend's `out_last_hidden` against the CPU forward's
+/// `result_norm` rows, and the K/V the two paths wrote into their caches.
+fn check_hidden_and_kv(model: &Arc<Model>, backend: &AccelerateLlamaPrefill, tokens: &[u32]) {
+    let cfg = model.cfg;
+    let ctx = tokens.len() + 2;
+    let mut kv_cpu = KvCache::new(
+        KvPrec::F16,
+        cfg.kv_layers(),
+        cfg.n_kv_head,
+        cfg.head_dim,
+        ctx,
+    );
+    let mut kv_acc = KvCache::new(
+        KvPrec::F16,
+        cfg.kv_layers(),
+        cfg.n_kv_head,
+        cfg.head_dim,
+        ctx,
+    );
+    let pool = Pool::new(THREADS);
+    let mut st = model.new_state(tokens.len(), 2, ctx, pool.width());
+    let mut stats = StepStats::default();
+    st.want_hidden = true; // layer::write_hidden: post-output_norm rows
+    model
+        .forward_marked(&mut st, &mut kv_cpu, &pool, tokens, 0, &[], &[], &mut stats)
+        .expect("CPU forward");
+
+    let mut hidden = vec![0.0f32; tokens.len() * cfg.d_model];
+    backend
+        .prefill_chunk(tokens, 0, &mut kv_acc, Some(&mut hidden))
+        .expect("Accelerate prefill");
+    let want = &st.hidden[..hidden.len()];
+    let sim = cosine(want, &hidden);
+    assert!(
+        sim >= 0.99999,
+        "last_hidden cosine {sim} < 0.99999 (max |Δ| {})",
+        want.iter()
+            .zip(&hidden)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max)
+    );
+
+    // Same bytes go into the cache the CPU decode will read.
+    let hd = cfg.head_dim;
+    let mut a = vec![0.0f32; tokens.len() * hd];
+    let mut b = vec![0.0f32; tokens.len() * hd];
+    for li in 0..cfg.kv_layers() {
+        for h in 0..cfg.n_kv_head {
+            kv_cpu.decode_block(true, li, h, 0, tokens.len(), &mut a);
+            kv_acc.decode_block(true, li, h, 0, tokens.len(), &mut b);
+            let ks = cosine(&a, &b);
+            assert!(ks >= 0.99999, "layer {li} kv head {h}: key cosine {ks}");
+            kv_cpu.decode_block(false, li, h, 0, tokens.len(), &mut a);
+            kv_acc.decode_block(false, li, h, 0, tokens.len(), &mut b);
+            let vs = cosine(&a, &b);
+            assert!(vs >= 0.99999, "layer {li} kv head {h}: value cosine {vs}");
+        }
+    }
+}
+
+#[test]
+fn accelerate_prefill_matches_cpu_hidden_and_decode_tokens() {
+    let dir = tmpdir("parity");
+    let shape = models::Dense {
+        d_model: 128,
+        n_layer: 4,
+        n_head: 4,
+        n_head_kv: 2, // GQA: four query heads per two KV heads
+        n_ff: 256,
+        ctx: MAX_CTX,
+        tied: false,
+    };
+    let path = models::write_dense(&dir, "llama", Format::F16, 9127, shape);
+    let model = peregrine_models::open(&path).expect("open synthetic llama F16");
+    let backend = Arc::new(
+        AccelerateLlamaPrefill::from_model(&model).expect("build Accelerate prefill backend"),
+    );
+    assert_eq!(backend.name(), "accelerate-llama-prefill");
+    assert_eq!(backend.calls(), 0);
+
+    check_hidden_and_kv(&model, &backend, &PROMPT);
+
+    let (cpu, _) = decode_tokens(model.clone(), None, None);
+    let (offloaded, calls) = decode_tokens(model, Some(backend), None);
+    assert!(calls >= 1, "the engine never handed a chunk to the backend");
+    assert_eq!(
+        offloaded, cpu,
+        "offloaded prefill changed the decoded tokens"
+    );
+    assert!(
+        offloaded.iter().any(|&t| t != PROMPT[PROMPT.len() - 1]),
+        "the synthetic model produced no new tokens"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chunked_continuation_prefill_keeps_token_parity() {
+    let dir = tmpdir("chunked");
+    let shape = models::Dense {
+        d_model: 128,
+        n_layer: 3,
+        n_head: 4,
+        n_head_kv: 2,
+        n_ff: 256,
+        ctx: MAX_CTX,
+        tied: false,
+    };
+    let path = models::write_dense(&dir, "llama", Format::F16, 4242, shape);
+    let model = peregrine_models::open(&path).expect("open synthetic llama F16");
+    let backend = Arc::new(AccelerateLlamaPrefill::from_model(&model).unwrap());
+    let (cpu, _) = decode_tokens(model.clone(), None, Some(4));
+    let (offloaded, calls) = decode_tokens(model, Some(backend), Some(4));
+    assert!(
+        calls >= 2,
+        "a 11-token prompt in 4-token chunks needs 3 calls, got {calls}"
+    );
+    assert_eq!(offloaded, cpu, "chunked offload changed the decoded tokens");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// Real M4 end-to-end A/B: synthetic Llama F16, CPU 1/4/8 threads against one
+/// `AccelerateLlamaPrefill` instance, 3 runs per cell, median TTFT, cosine and
+/// token parity. Ignored in CI; run with `--ignored --nocapture`.
+#[test]
+#[ignore = "genuine M4 timing benchmark (minutes); not a CI gate"]
+fn m4_end_to_end_prefill_ab() {
+    let dir = tmpdir("m4-ab");
+    let shape = models::Dense {
+        d_model: 1024,
+        n_layer: 8,
+        n_head: 16,
+        n_head_kv: 4,
+        n_ff: 2816,
+        ctx: 4096,
+        tied: false,
+    };
+    let path = models::write_dense(&dir, "llama", Format::F16, 0x4d34, shape);
+    let model = peregrine_models::open(&path).expect("open synthetic llama F16");
+    let backend = Arc::new(AccelerateLlamaPrefill::from_model(&model).unwrap());
+    let n_vocab = model.cfg.n_vocab;
+
+    for &prompt_len in &[512usize, 2048usize] {
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|i| ((i * 7 + 3) % (n_vocab - 2)) as u32)
+            .collect();
+        let mut cpu_med = std::collections::BTreeMap::new();
+        let mut reference = Vec::new();
+        for &threads in &[1usize, 4, 8] {
+            let mut times = Vec::new();
+            for _ in 0..3 {
+                let mut e = Engine::new(model.clone(), threads, prompt_len + 16, 1, KvPrec::F16, 0);
+                let t0 = Instant::now();
+                e.admit(prompt.clone(), slot_cfg()).unwrap();
+                let mut out = Vec::new();
+                let mut ttft = 0.0;
+                while e.active() > 0 && out.len() < TOKENS {
+                    for em in e.step() {
+                        if ttft == 0.0 {
+                            ttft = t0.elapsed().as_secs_f64();
+                        }
+                        out.push(em.token);
+                    }
+                }
+                assert_eq!(out.len(), TOKENS);
+                if reference.is_empty() {
+                    reference = out.clone();
+                }
+                assert_eq!(out, reference, "CPU token count changed with threads");
+                times.push(ttft);
+            }
+            cpu_med.insert(threads, median(&mut times));
+        }
+        let mut acc_times = Vec::new();
+        let mut acc_tokens = Vec::new();
+        for _ in 0..3 {
+            let mut e = Engine::new(model.clone(), 4, prompt_len + 16, 1, KvPrec::F16, 0);
+            e.set_prefill_offload(backend.clone());
+            let t0 = Instant::now();
+            e.admit(prompt.clone(), slot_cfg()).unwrap();
+            let mut out = Vec::new();
+            let mut ttft = 0.0;
+            while e.active() > 0 && out.len() < TOKENS {
+                for em in e.step() {
+                    if ttft == 0.0 {
+                        ttft = t0.elapsed().as_secs_f64();
+                    }
+                    out.push(em.token);
+                }
+            }
+            assert_eq!(out.len(), TOKENS);
+            if acc_tokens.is_empty() {
+                acc_tokens = out.clone();
+            }
+            assert_eq!(out, acc_tokens, "Accelerate tokens changed between runs");
+            acc_times.push(ttft);
+        }
+        assert!(backend.calls() >= 3, "offload never ran");
+        assert_eq!(
+            acc_tokens, reference,
+            "offloaded prefill changed the tokens"
+        );
+
+        // Hidden parity on the benchmarked shape and the full prompt
+        // (post-output_norm rows, one per token).
+        let hd = &prompt[..];
+        let ctx = hd.len() + 2;
+        let mut kv_cpu = KvCache::new(
+            KvPrec::F16,
+            model.cfg.kv_layers(),
+            model.cfg.n_kv_head,
+            model.cfg.head_dim,
+            ctx,
+        );
+        let mut kv_acc = KvCache::new(
+            KvPrec::F16,
+            model.cfg.kv_layers(),
+            model.cfg.n_kv_head,
+            model.cfg.head_dim,
+            ctx,
+        );
+        let pool = Pool::new(4);
+        let mut st = model.new_state(hd.len(), 2, ctx, pool.width());
+        let mut stats = StepStats::default();
+        st.want_hidden = true;
+        model
+            .forward_marked(&mut st, &mut kv_cpu, &pool, hd, 0, &[], &[], &mut stats)
+            .unwrap();
+        let mut hidden = vec![0.0f32; hd.len() * model.cfg.d_model];
+        backend
+            .prefill_chunk(hd, 0, &mut kv_acc, Some(&mut hidden))
+            .unwrap();
+        let sim = cosine(&st.hidden[..hidden.len()], &hidden);
+        assert!(sim >= 0.99999, "benchmark shape hidden cosine {sim}");
+
+        let acc = median(&mut acc_times);
+        println!("prompt_len={prompt_len} hidden_cosine={sim:.12} token_parity=true");
+        for (&t, &cpu) in cpu_med.iter() {
+            let tok_s_cpu = prompt_len as f64 / cpu;
+            let tok_s_acc = prompt_len as f64 / acc;
+            println!(
+                "N04_AB prompt={prompt_len} cpu_threads={t} cpu_ttft_ms={:.3} \
+                 cpu_tok_s={tok_s_cpu:.2} acc_ttft_ms={:.3} acc_tok_s={tok_s_acc:.2} \
+                 speedup={:.3}x",
+                cpu * 1e3,
+                acc * 1e3,
+                cpu / acc
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
