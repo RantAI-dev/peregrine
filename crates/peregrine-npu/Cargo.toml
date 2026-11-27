@@ -17,6 +17,11 @@ publish = false
 [dependencies]
 peregrine-core = { workspace = true, default-features = false }
 
+# Dev-only: the handoff test loads a synthetic F16 Llama so the whole path runs
+# in CI with no model file and no runtime dependency in the shipped crate.
+[dev-dependencies]
+peregrine-models = { workspace = true, default-features = false, features = ["arch-llama"] }
+
 [features]
 default = []
 # Apple Neural Engine via CoreML / BNNS. macOS system frameworks are considered

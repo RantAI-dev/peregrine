@@ -9,7 +9,7 @@
 
 use peregrine_core::kv::KvCache;
 
-use crate::traits::{EncoderOffload, PrefillOffload, BUCKETS};
+use peregrine_core::offload::{EncoderOffload, PrefillOffload, BUCKETS};
 
 /// The shape a backend is built for. A real backend gets this from the model
 /// config at construction; the mock carries it so it can fill `KvCache` slots.

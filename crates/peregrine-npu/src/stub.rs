@@ -4,8 +4,8 @@
 //! Until then, a host that opts in gets an explicit error rather than a silent
 //! CPU fallback, so an accuracy report can never be mistaken for an NPU result.
 
-use crate::traits::{EncoderOffload, PrefillOffload, BUCKETS};
 use peregrine_core::kv::KvCache;
+use peregrine_core::offload::{EncoderOffload, PrefillOffload, BUCKETS};
 
 /// A backend slot that is reserved but not yet implemented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

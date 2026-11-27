@@ -14,10 +14,11 @@
 //! accuracy gates of ADR 0003 before it leaves Experimental.
 
 mod mock;
-mod traits;
 
 pub use mock::{mock_k, mock_scalar, mock_v, Geometry, MockOffload};
-pub use traits::{pick_bucket, EncoderOffload, PrefillOffload, BUCKETS};
+// The ABI lives in `peregrine-core` (zero dependencies) so the engine can accept
+// a backend without depending on this crate. Re-export it unchanged (ADR 0009).
+pub use peregrine_core::offload::*;
 
 /// Placeholder behind each `npu-*` feature until its real backend lands in N02.
 ///

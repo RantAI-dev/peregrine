@@ -70,6 +70,7 @@ pub mod lbq {
     pub struct Slb;
 }
 pub mod model;
+pub mod offload;
 pub mod options;
 pub mod packcache;
 pub mod pool;
