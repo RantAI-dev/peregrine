@@ -1,6 +1,6 @@
 //! Root-mean-square normalisation blocks.
 
-use crate::blocks::par::{for_row_chunks, for_row_chunks_2, Sched};
+use crate::blocks::par::{for_row_chunks, for_row_chunks_2, for_row_chunks_3, Sched};
 use crate::blocks::ROW_PARALLEL;
 use crate::gguf::{f16, Format, TensorInfo};
 use crate::model::{StepStats, Weights};
@@ -153,4 +153,243 @@ pub fn norm_rows(
     // Once per call, like the matmuls: the vector crosses the memory interface
     // once however many rows reuse it.
     stats.bytes_weights += weight.bytes();
+}
+
+/// For every batch row: add `resid[b]` into `x[b]`, RMSNorm the sum into `xb[b]` and
+/// quantise it into `acts[b]`, in one parallel pass.
+///
+/// This is the post-attention residual of a layer followed by the next norm of the same
+/// rows. The addition is element by element in the same order as the standalone residual
+/// loop, and the norm and the quantisation are the same calls `norm_rows` makes, so every
+/// byte of `x`, `xb` and `acts` is bit-identical to running the two passes separately.
+#[allow(clippy::too_many_arguments)]
+pub fn resid_norm_rows(
+    w: &Weights,
+    weight: &TensorInfo,
+    d_model: usize,
+    eps: f32,
+    x: &mut [f32],
+    resid: &[f32],
+    xb: &mut [f32],
+    acts: &mut [QuantAct],
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let d = d_model;
+    assert!(x.len() >= nb * d, "the residual rows are too short");
+    assert!(resid.len() >= nb * d, "the addend rows are too short");
+    assert!(xb.len() >= nb * d, "the norm rows are too short");
+    assert!(acts.len() >= nb, "the activation rows are too short");
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_row_chunks_3(
+        pool,
+        parallel,
+        x,
+        d,
+        xb,
+        d,
+        acts,
+        1,
+        nb,
+        Sched::Static,
+        |_wk, rows, x_chunk, xb_chunk, acts_chunk| {
+            for (i, b) in rows.enumerate() {
+                let row = &mut x_chunk[i * d..(i + 1) * d];
+                let addend = &resid[b * d..(b + 1) * d];
+                crate::prof::time(crate::prof::Slot::Resid, || {
+                    for (v, r) in row.iter_mut().zip(addend) {
+                        *v += *r;
+                    }
+                });
+                let out = &mut xb_chunk[i * d..(i + 1) * d];
+                crate::prof::time(crate::prof::Slot::Norm, || {
+                    rmsnorm_into(w, weight, eps, row, out)
+                });
+                crate::prof::time(crate::prof::Slot::Quant, || acts_chunk[i].fill(out));
+            }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+    stats.bytes_weights += weight.bytes();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Gguf;
+    use crate::model::{FpStore, KqStore, TileStore};
+
+    /// Write a one-tensor F32 GGUF, so the norm reads its weight exactly as it does in a model.
+    fn norm_weights(d: usize) -> (Weights, TensorInfo, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "peregrine-norm-fused-{}-{d}.gguf",
+            std::process::id()
+        ));
+        let weight: Vec<f32> = (0..d).map(|i| 0.5 + (i % 7) as f32 * 0.125).collect();
+        let mut bytes = Vec::new();
+        for v in &weight {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&4u64.to_le_bytes());
+        out.extend_from_slice(b"norm");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(d as u64).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // F32
+        out.extend_from_slice(&0u64.to_le_bytes()); // first tensor, relative to data_start
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&bytes);
+        std::fs::write(&path, out).expect("write the test model");
+        let g = Gguf::open(&path).expect("open the test model");
+        let t = g.tensor("norm").expect("the norm tensor").clone();
+        let w = Weights {
+            g,
+            tiles: TileStore::default(),
+            kq: KqStore::default(),
+            fp: FpStore::default(),
+            q8: KqStore::default(),
+            #[cfg(feature = "littlebit")]
+            lb: None,
+        };
+        (w, t, path)
+    }
+
+    /// Every byte of every activation, with floats compared by bits.
+    fn act_bits(a: &QuantAct) -> Vec<u32> {
+        let mut v = Vec::new();
+        v.push(a.n as u32);
+        v.push(a.prompt as u32);
+        v.extend(a.q.iter().map(|&x| x as u32));
+        v.extend(a.d.iter().map(|x| x.to_bits()));
+        v.extend(a.sums.iter().map(|&x| x as u32));
+        v.extend(a.sums16.iter().map(|&x| x as u32));
+        v.extend(a.lane_sums.iter().map(|&x| x as u32));
+        v.extend(a.qk.iter().map(|&x| x as u32));
+        v.extend(a.dk.iter().map(|x| x.to_bits()));
+        v.extend(a.bsums.iter().map(|&x| x as u32));
+        v.push(a.ternary as u32);
+        v.extend(a.tq.iter().map(|&x| x as u32));
+        v.extend(a.tp.iter().map(|&x| x as u32));
+        v.extend(a.td.iter().map(|x| x.to_bits()));
+        v.extend(a.tls.iter().map(|&x| x as u32));
+        v.push(a.tb_span as u32);
+        v.extend(a.tb.iter().map(|&x| x as u32));
+        v.extend(a.tbd.iter().map(|x| x.to_bits()));
+        v.extend(a.tbn.iter().map(|&x| x as u32));
+        v.push(a.ptq1 as u32);
+        v.extend(a.t1a.iter().map(|&x| x as u32));
+        v.extend(a.t1init.iter().map(|&x| x as u32));
+        v.extend(a.t1sc.iter().map(|x| x.to_bits()));
+        v.extend(a.xf.iter().map(|x| x.to_bits()));
+        v.push(a.keep_f32 as u32);
+        v.push(a.quantize as u32);
+        v.push(a.k_layout as u32);
+        v
+    }
+
+    /// Fusing the residual add into the norm must not change one bit of the residual stream,
+    /// the normalised rows or their quantised activations, at any batch width or thread count.
+    #[test]
+    fn resid_norm_rows_is_bit_identical_to_resid_then_norm() {
+        let (d, eps) = (64usize, 1e-5f32);
+        let (w, weight, path) = norm_weights(d);
+        for nb in [1usize, 7, 16, 64] {
+            let mut x = vec![0.0f32; nb * d];
+            let mut resid = vec![0.0f32; nb * d];
+            for b in 0..nb {
+                for i in 0..d {
+                    x[b * d + i] = ((b * 17 + i * 7) % 41) as f32 * 0.125 - 2.0;
+                    resid[b * d + i] = ((b * 29 + i * 11) % 37) as f32 * 0.25 - 4.0;
+                }
+            }
+            for threads in [1usize, 2, 4] {
+                let pool = Pool::new(threads);
+                let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+                let mut x_ref = x.clone();
+                let xb2: &[f32] = &resid;
+                for_row_chunks(
+                    &pool,
+                    parallel,
+                    &mut x_ref,
+                    d,
+                    nb,
+                    Sched::Static,
+                    |_wk, rows, xc| {
+                        let base = rows.start * d;
+                        for (i, v) in xc.iter_mut().enumerate() {
+                            *v += xb2[base + i];
+                        }
+                    },
+                );
+                let mut xb_ref = vec![0.0f32; nb * d];
+                let mut acts_ref: Vec<QuantAct> =
+                    (0..nb).map(|_| QuantAct::with_capacity(d)).collect();
+                let mut st_ref = StepStats::default();
+                norm_rows(
+                    &w,
+                    &weight,
+                    d,
+                    eps,
+                    &x_ref,
+                    &mut xb_ref,
+                    &mut acts_ref,
+                    nb,
+                    &pool,
+                    &mut st_ref,
+                );
+
+                let mut x_fused = x.clone();
+                let mut xb_fused = vec![0.0f32; nb * d];
+                let mut acts_fused: Vec<QuantAct> =
+                    (0..nb).map(|_| QuantAct::with_capacity(d)).collect();
+                let mut st_fused = StepStats::default();
+                resid_norm_rows(
+                    &w,
+                    &weight,
+                    d,
+                    eps,
+                    &mut x_fused,
+                    &resid,
+                    &mut xb_fused,
+                    &mut acts_fused,
+                    nb,
+                    &pool,
+                    &mut st_fused,
+                );
+
+                let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+                assert_eq!(
+                    bits(&x_fused),
+                    bits(&x_ref),
+                    "x, nb={nb}, threads={threads}"
+                );
+                assert_eq!(
+                    bits(&xb_fused),
+                    bits(&xb_ref),
+                    "xb, nb={nb}, threads={threads}"
+                );
+                for i in 0..nb {
+                    assert_eq!(
+                        act_bits(&acts_fused[i]),
+                        act_bits(&acts_ref[i]),
+                        "acts[{i}], nb={nb}, threads={threads}"
+                    );
+                }
+                assert_eq!(
+                    st_fused.bytes_weights, st_ref.bytes_weights,
+                    "weight accounting, nb={nb}, threads={threads}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
 }

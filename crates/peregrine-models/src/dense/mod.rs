@@ -1088,17 +1088,44 @@ impl Architecture for Dense {
             );
         }
 
+        // With no tapped layer, a layer's post-FFN residual has no observer before the next
+        // layer's attention norm, so the add is deferred into that norm. `copy_tap` must still
+        // see the finished residual stream, so a tapped pass keeps both adds standalone.
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             // ---- attention ----
-            layer::attention_rows(w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats);
+            if pending_resid {
+                peregrine_core::blocks::norm::resid_norm_rows(
+                    w,
+                    &l.attn.attn_norm,
+                    cfg.d_model,
+                    cfg.eps,
+                    &mut st.x,
+                    &st.xb2,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+                layer::attention_rows_no_norm_no_resid(
+                    w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
+                );
+            } else {
+                layer::attention_rows_no_resid(
+                    w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
+                );
+            }
+            pending_resid = false;
 
-            // ---- feed-forward ----
-            peregrine_core::blocks::norm::norm_rows(
+            // ---- feed-forward: the post-attention residual and the norm share one pass ----
+            peregrine_core::blocks::norm::resid_norm_rows(
                 w,
                 &l.ffn_norm,
                 cfg.d_model,
                 cfg.eps,
-                &st.x,
+                &mut st.x,
+                &st.xb2,
                 &mut st.xb,
                 &mut st.acts,
                 nb,
@@ -1172,7 +1199,11 @@ impl Architecture for Dense {
                     )
                 });
             }
-            {
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.xb2` while it normalises; nothing
+                // between here and there reads `st.x`.
+                pending_resid = true;
+            } else {
                 let xb2: &[f32] = &st.xb2;
                 let parallel = nb >= peregrine_core::blocks::ROW_PARALLEL && pool.width() > 1;
                 peregrine_core::prof::time(peregrine_core::prof::Slot::Resid, || {

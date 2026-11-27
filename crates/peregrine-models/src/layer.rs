@@ -65,19 +65,81 @@ pub(crate) fn attention_rows(
     positions: &[usize],
     stats: &mut StepStats,
 ) {
-    // ---- the normed residual ----
-    peregrine_core::blocks::norm::norm_rows(
-        w,
-        &l.attn_norm,
-        cfg.d_model,
-        cfg.eps,
-        &st.x,
-        &mut st.xb,
-        &mut st.acts,
-        nb,
-        pool,
-        stats,
+    attention_rows_inner(
+        w, cfg, st, caches, pool, l, li, nb, positions, stats, true, true,
     );
+}
+
+/// As [`attention_rows`], but leaves the post-attention residual add to the caller: dense
+/// follows this with `norm::resid_norm_rows` for `ffn_norm`, which adds `st.xb2` in the same pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_rows_no_resid(
+    w: &Weights,
+    cfg: &Config,
+    st: &mut State,
+    caches: &mut peregrine_core::model::Caches<'_>,
+    pool: &Pool,
+    l: &AttnWeights,
+    li: usize,
+    nb: usize,
+    positions: &[usize],
+    stats: &mut StepStats,
+) {
+    attention_rows_inner(
+        w, cfg, st, caches, pool, l, li, nb, positions, stats, true, false,
+    );
+}
+
+/// As [`attention_rows_no_resid`], but also leaves the layer's own attention norm to the caller:
+/// dense has already fused the previous layer's post-FFN residual into it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_rows_no_norm_no_resid(
+    w: &Weights,
+    cfg: &Config,
+    st: &mut State,
+    caches: &mut peregrine_core::model::Caches<'_>,
+    pool: &Pool,
+    l: &AttnWeights,
+    li: usize,
+    nb: usize,
+    positions: &[usize],
+    stats: &mut StepStats,
+) {
+    attention_rows_inner(
+        w, cfg, st, caches, pool, l, li, nb, positions, stats, false, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_rows_inner(
+    w: &Weights,
+    cfg: &Config,
+    st: &mut State,
+    caches: &mut peregrine_core::model::Caches<'_>,
+    pool: &Pool,
+    l: &AttnWeights,
+    li: usize,
+    nb: usize,
+    positions: &[usize],
+    stats: &mut StepStats,
+    do_norm: bool,
+    do_resid: bool,
+) {
+    // ---- the normed residual ----
+    if do_norm {
+        peregrine_core::blocks::norm::norm_rows(
+            w,
+            &l.attn_norm,
+            cfg.d_model,
+            cfg.eps,
+            &st.x,
+            &mut st.xb,
+            &mut st.acts,
+            nb,
+            pool,
+            stats,
+        );
+    }
     // ---- the queries, keys and values ----
     {
         let lbx = Disjoint::new(&mut st.lb_x);
@@ -237,7 +299,7 @@ pub(crate) fn attention_rows(
             )
         });
     }
-    {
+    if do_resid {
         let xb2: &[f32] = &st.xb2;
         let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
         peregrine_core::prof::time(peregrine_core::prof::Slot::Resid, || {
