@@ -154,6 +154,31 @@ pub struct Needs {
     pub hidden: bool,
     /// The target's tapped hidden states per row (`State::set_taps`).
     pub taps: bool,
+    /// DFly2 KV Share: this drafter reads the target's KV cache directly
+    /// instead of keeping a private copy of the committed positions.
+    ///
+    /// Opt in: every existing drafter leaves this `false`, so the engine's
+    /// prefix-restore rule is unchanged for them.
+    pub target_kv: bool,
+    /// DFly2 Index Share: this drafter wants the per-layer top-k selected
+    /// positions alongside the KV cache.
+    ///
+    /// Opt in and unused by today's engine (it passes `None`); a drafter that
+    /// asks for it cannot restore a prefix whose indices were not recomputed.
+    pub sparse_indices: bool,
+}
+
+/// Opt-in context the engine hands to a drafter that shares its state (DFly2).
+///
+/// Both fields are `None` for a drafter that did not ask for them, so the
+/// default implementation of [`Drafter::propose_with_ctx`] is exactly
+/// [`Drafter::propose`] for every existing drafter.
+#[derive(Default)]
+pub struct DraftContext<'a> {
+    /// The target's KV cache, when `Needs::target_kv` is set.
+    pub kv: Option<&'a crate::kv::KvCache>,
+    /// Per-layer sparse indices, when `Needs::sparse_indices` is set.
+    pub sparse_indices: Option<&'a [Vec<u32>]>,
 }
 
 /// A drafter's proposal, written into a buffer the engine owns and reuses (no
@@ -232,6 +257,25 @@ pub trait Drafter: Send + std::any::Any {
         pick: &mut dyn FnMut(usize, &[f32]) -> u32,
         out: &mut Proposal,
     );
+
+    /// [`Drafter::propose`] with the engine's opt-in shared state (DFly2).
+    ///
+    /// The default delegates to `propose`, so a drafter that needs nothing
+    /// shared implements only the original method and keeps its exact
+    /// behaviour. A KV-sharing drafter overrides this to read `ctx.kv`.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_with_ctx(
+        &mut self,
+        anchor: u32,
+        anchor_pos: usize,
+        k_max: usize,
+        pool: &Pool,
+        pick: &mut dyn FnMut(usize, &[f32]) -> u32,
+        out: &mut Proposal,
+        _ctx: DraftContext<'_>,
+    ) {
+        self.propose(anchor, anchor_pos, k_max, pool, pick, out)
+    }
 
     /// Position `pos` was committed with `token`; `taps`/`hidden` are the
     /// target's rows for it (empty when not needed).

@@ -44,6 +44,17 @@ fn mixed() -> bool {
     *M.get_or_init(|| crate::options::get().mix)
 }
 
+/// Whether restoring a prefix is safe with this drafter attached (DFly2 KV Share).
+///
+/// A drafter that keeps its own taps, hidden rows, sparse indices or private KV
+/// state would be left describing positions the restored cache no longer holds;
+/// those requests still start at position 0. A KV-sharing drafter reads the
+/// target's cache itself, so there is no private state to invalidate.
+fn prefix_restorable_with(d: &dyn crate::draft::Drafter) -> bool {
+    let n = d.needs();
+    n.target_kv && !n.hidden && !n.taps && !n.sparse_indices && d.tap_layers().is_empty()
+}
+
 /// The prompt tokens one weight pass carries (`PEREGRINE_PREFILL_CHUNK`).
 ///
 /// The engine prefills a prompt in pieces of this size, so a long prompt is read in several passes.
@@ -697,6 +708,9 @@ pub struct Engine {
     /// The proposal the drafter writes into: the engine's own buffer, reused,
     /// so a draft costs no allocation.
     proposal: crate::draft::Proposal,
+    /// A caller-built drafter for the next admitted slot (DFly2 experiments and
+    /// tests). `None` for ordinary requests, which pick one from `SlotCfg`.
+    next_drafter: Option<(Box<dyn crate::draft::Drafter>, usize)>,
     /// The verification pass's own rows: the anchor and the drafted tokens,
     /// their positions and the rows that want logits. The engine's buffers,
     /// reused.
@@ -1036,6 +1050,7 @@ impl Engine {
             vcost: crate::draft::VerifyCost::default(),
             max_logit_rows,
             proposal: crate::draft::Proposal::default(),
+            next_drafter: None,
             v_toks: Vec::new(),
             v_pos: Vec::new(),
             v_want: Vec::new(),
@@ -1058,6 +1073,16 @@ impl Engine {
     /// exact kernels whatever this says.
     pub fn set_fast_prompt(&mut self, on: bool) {
         self.fast_prompt = on;
+    }
+
+    /// Give the next admitted slot a caller-built drafter (DFly2 KV Share).
+    ///
+    /// Ordinary requests choose theirs through [`SlotCfg::drafter`]; this is
+    /// the hook for a caller that builds its own drafter and needs it in place
+    /// *before* the prefix store is consulted at admission. The depth is how
+    /// many tokens the engine may ask it for (0: let the drafter decide).
+    pub fn set_next_drafter(&mut self, drafter: Box<dyn crate::draft::Drafter>, depth: usize) {
+        self.next_drafter = Some((drafter, depth));
     }
 
     /// Turn constrained decoding's forced-token fast-forward on or off (T07).
@@ -1600,8 +1625,9 @@ impl Engine {
         // cover everything before it. A group's leader may only restore what the whole group shares.
         let cap = forking.map_or(prompt.len() - 1, |f| f.at);
         // The drafter the slot asks for, built for this slot. It is built
-        // before the prefix store is consulted: a drafter's corpus and context
-        // start at position 0, so a restored prefix would leave them short.
+        // before the prefix store is consulted: a drafter with private state
+        // starts at position 0, so a restored prefix would leave that state
+        // short. A KV-sharing drafter has none, and may reuse the prefix.
         let asked = match self.make_asked_drafter(&cfg.drafter) {
             Ok(d) => d,
             Err(e) => return self.refuse(prompt, cache, e),
@@ -1656,7 +1682,11 @@ impl Engine {
             // S4.9j: a group's follower forwards nothing of its own: its leader forwards the shared
             // beginning and the state is copied in at `fork_at`.
             0
-        } else if asked.is_some() || matches!(want, Want::Pooled(_) | Want::Head) {
+        } else if asked
+            .as_ref()
+            .is_some_and(|(d, _)| !prefix_restorable_with(d.as_ref()))
+            || matches!(want, Want::Pooled(_) | Want::Head)
+        {
             // A pooled or head slot starts at position 0: `Mean` needs every row of the text,
             // and a head reads row 0 of the text (or its mean), so a restored prefix would
             // leave rows uncomputed.
@@ -1801,7 +1831,10 @@ impl Engine {
     /// `None` when the slot asks for none. `Err` when the request cannot be
     /// served: a drafter a hybrid model cannot use, or a drafter directory that
     /// does not load.
-    fn make_asked_drafter(&self, choice: &DrafterChoice) -> Result<AskedDrafter, String> {
+    fn make_asked_drafter(&mut self, choice: &DrafterChoice) -> Result<AskedDrafter, String> {
+        if let Some(d) = self.next_drafter.take() {
+            return Ok(Some(d));
+        }
         match choice {
             DrafterChoice::None => Ok(None),
             DrafterChoice::Suffix { min_order, max_len } => {
@@ -3382,7 +3415,14 @@ impl Engine {
         // 12-core / 24-thread host this step ran 5-6x slower than plain
         // decode).
         let pool = self.pool1.as_ref().unwrap_or(&self.pool);
-        d.propose(anchor, pos, k_max, pool, &mut pick, &mut self.proposal);
+        // DFly2 KV Share: a drafter that asked for the target's cache reads it
+        // here. The engine passes no sparse indices yet; a drafter that needs
+        // them cannot restore a prefix (see `prefix_restorable_with`).
+        let ctx = crate::draft::DraftContext {
+            kv: d.needs().target_kv.then_some(&s.kv),
+            sparse_indices: None,
+        };
+        d.propose_with_ctx(anchor, pos, k_max, pool, &mut pick, &mut self.proposal, ctx);
         let n = self.proposal.toks.len();
         // The drafter's own policy first: an exact count (the DSpark head
         // under `PEREGRINE_DSPARK_K`) is measured, not priced.
