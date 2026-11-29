@@ -1756,6 +1756,94 @@ pub fn combine_row(
     }
 }
 
+/// Deterministic attention over an explicit, strictly ascending set of cache
+/// positions (DFly2 Index Share).
+///
+/// This is the scalar engine's own arithmetic on a gathered tile: the same
+/// `scores` tree, the same [`crate::vmath::exp_shift_sum`] `f64` denominator,
+/// the same ascending `mix` of values, the same `BLOCK`-aligned online
+/// rescale and the same [`combine_row`] finish (whose sink exponential is
+/// [`peregrine_kernels::vmath::exp_scalar`]). No `exp`/`powf` call is made here
+/// and every read of the cache goes through `KvCache::decode_block`, so F16,
+/// F32 and int8 caches all use the engine's defined reader.
+///
+/// When `indices` lists every position of a cache, the result is the same as
+/// the dense attention path for that row; when it lists a subset, it is the
+/// dense attention of a cache holding just those positions, in that order.
+/// An empty list (with no sink to contribute) yields zeros.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_indexed(
+    q: &[f32],
+    kv: &KvCache,
+    layer: usize,
+    kv_head: usize,
+    scale: f32,
+    indices: &[u32],
+    sink: Option<f32>,
+    out: &mut [f32],
+) {
+    let hd = q.len();
+    assert!(
+        out.len() >= hd,
+        "the output must hold one head's dimensions"
+    );
+    let mut prev: Option<usize> = None;
+    for &w in indices {
+        let p = w as usize;
+        assert!(p < kv.filled(), "index {p} is past the cache's filled rows");
+        assert!(
+            prev.is_none_or(|q| q < p),
+            "indices must be strictly ascending, got {} after {prev:?}",
+            p
+        );
+        prev = Some(p);
+    }
+    if indices.is_empty() {
+        out[..hd].fill(0.0);
+        return;
+    }
+    // A rotated cache works in the rotated space, exactly as [`run`] does; the
+    // output is un-rotated once by `combine_row`.
+    let mut rotated_q = Vec::new();
+    let q = if kv.rotated() {
+        rotated_q.extend_from_slice(q);
+        crate::vmath::hadamard(&mut rotated_q);
+        rotated_q.as_slice()
+    } else {
+        q
+    };
+    let mut o = vec![0.0f32; hd];
+    let mut kf = vec![0.0f32; BLOCK * hd];
+    let mut vf = vec![0.0f32; BLOCK * hd];
+    let mut s = vec![0.0f32; BLOCK];
+    let (mut m, mut l) = (f32::NEG_INFINITY, 0.0f64);
+    let mut start = 0;
+    while start < indices.len() {
+        // The tile boundaries are the global `BLOCK` grid, the same cut the
+        // dense path takes, so an all-positions call also agrees with it bit
+        // for bit.
+        let end = ((start / BLOCK + 1) * BLOCK).min(indices.len());
+        let bn = end - start;
+        for (j, &idx) in indices[start..end].iter().enumerate() {
+            let pos = idx as usize;
+            kv.decode_block(true, layer, kv_head, pos, 1, &mut kf[j * hd..(j + 1) * hd]);
+            kv.decode_block(false, layer, kv_head, pos, 1, &mut vf[j * hd..(j + 1) * hd]);
+        }
+        let scores_s = &mut s[..bn];
+        scores(&q[..hd], &kf[..bn * hd], bn, hd, scale, scores_s);
+        let m_new = m.max(crate::vmath::max(scores_s));
+        let psum = crate::vmath::exp_shift_sum(scores_s, m_new);
+        // The rescale is the dense path's too, including its choice of
+        // exponential (`det_exp` on this tier, `exp_scalar` on the others).
+        let alpha = crate::vmath::det_exp(m - m_new);
+        l = l * alpha as f64 + psum;
+        mix(&mut o, alpha, scores_s, &vf[..bn * hd], hd);
+        m = m_new;
+        start = end;
+    }
+    combine_row(&[(&o, m, l)], sink, kv.rotated(), &mut out[..hd]);
+}
+
 /// Whether the F16 cache can be consumed directly by the register-blocked kernels.
 ///
 /// On x86 F16C widens the stored halves in registers and AVX2+FMA do the arithmetic;
@@ -7043,6 +7131,181 @@ mod tests {
                     "the first row moved at {nb} rows, {threads} threads"
                 );
             }
+        }
+    }
+
+    // ---- indexed attention (DFly2 Index Share) ----
+
+    /// The scalar specification with a sink and an explicit position list:
+    /// the same f64 scores and weights as [`reference`], plus the sink's
+    /// exponential in the denominator only.
+    fn reference_indexed(
+        sh: &Shape,
+        q: &[f32],
+        ks: &[Vec<f32>],
+        vs: &[Vec<f32>],
+        positions: &[u32],
+        sink: Option<f32>,
+    ) -> Vec<f32> {
+        let hd = sh.head_dim;
+        let sc: Vec<f64> = positions
+            .iter()
+            .map(|&p| {
+                q[..hd]
+                    .iter()
+                    .zip(&ks[p as usize])
+                    .map(|(a, b)| *a as f64 * *b as f64)
+                    .sum::<f64>()
+                    * sh.scale as f64
+            })
+            .collect();
+        let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let e: Vec<f64> = sc.iter().map(|s| (s - m).exp()).collect();
+        let z: f64 = e.iter().sum::<f64>() + sink.map_or(0.0, |s| (s as f64 - m).exp());
+        let mut out = vec![0.0f32; hd];
+        for d in 0..hd {
+            let acc: f64 = positions
+                .iter()
+                .enumerate()
+                .map(|(j, &p)| e[j] * vs[p as usize][d] as f64)
+                .sum();
+            out[d] = (acc / z) as f32;
+        }
+        out
+    }
+
+    #[test]
+    fn attend_indexed_all_positions_matches_dense_reference() {
+        for &n in &[1usize, 17, 64, 130] {
+            for &hd in &[64usize, 128] {
+                for prec in [KvPrec::F16, KvPrec::F32] {
+                    let sh = Shape {
+                        n_head: 1,
+                        n_kv_head: 1,
+                        head_dim: hd,
+                        nb: 1,
+                        start_pos: n - 1,
+                        scale: 1.0 / (hd as f32).sqrt(),
+                        window: None,
+                        sinks: None,
+                        fast: None,
+                    };
+                    let (kv, q, ks, vs) = setup(prec, &sh, 1);
+                    // The reference sees the values the cache actually stores.
+                    let round = |x: &Vec<f32>| {
+                        x.iter()
+                            .map(|v| crate::gguf::f16(crate::gguf::to_f16(*v)))
+                            .collect::<Vec<f32>>()
+                    };
+                    let (want_ks, want_vs) = if prec == KvPrec::F16 {
+                        (
+                            ks.iter().map(round).collect(),
+                            vs.iter().map(round).collect(),
+                        )
+                    } else {
+                        (ks.clone(), vs.clone())
+                    };
+                    let positions: Vec<u32> = (0..n as u32).collect();
+                    for sink in [None, Some(0.75f32)] {
+                        let mut got = vec![0.0f32; hd];
+                        attend_indexed(&q, &kv, 0, 0, sh.scale, &positions, sink, &mut got);
+                        let want = reference_indexed(&sh, &q, &want_ks, &want_vs, &positions, sink);
+                        let err = max_rel(&got, &want);
+                        let tol = if prec == KvPrec::F16 { 2e-4 } else { 2e-5 };
+                        assert!(
+                            err < tol,
+                            "n={n} hd={hd} {prec:?} sink={sink:?}: relative error {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attend_indexed_subset_matches_gathered_dense() {
+        for &hd in &[64usize, 128] {
+            for prec in [KvPrec::F16, KvPrec::F32] {
+                let n = 43usize;
+                let sh = Shape {
+                    n_head: 1,
+                    n_kv_head: 1,
+                    head_dim: hd,
+                    nb: 1,
+                    start_pos: n - 1,
+                    scale: 1.0 / (hd as f32).sqrt(),
+                    window: None,
+                    sinks: None,
+                    fast: None,
+                };
+                let (kv, q, _, _) = setup(prec, &sh, 1);
+                let positions: Vec<u32> = vec![1, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+                let m = positions.len();
+                // The gathered cache holds exactly the stored rows of the
+                // selected positions, so its dense attention is the definition.
+                let mut gathered = KvCache::new(prec, 1, 1, hd, m + 1);
+                let (mut krow, mut vrow) = (vec![0.0f32; hd], vec![0.0f32; hd]);
+                for (j, &p) in positions.iter().enumerate() {
+                    kv.decode_block(true, 0, 0, p as usize, 1, &mut krow);
+                    kv.decode_block(false, 0, 0, p as usize, 1, &mut vrow);
+                    gathered.put(0, 0, j, &krow, &vrow);
+                }
+                gathered.advance(m);
+                let dense_sh = Shape {
+                    start_pos: m - 1,
+                    ..sh
+                };
+                let serial = Plan {
+                    parallel: false,
+                    row_blocks: 1,
+                    pos_chunks: 1,
+                };
+                for sink in [None, Some(-0.5f32)] {
+                    let sink_slice = sink.map(|s| [s]);
+                    let with_sink = Shape {
+                        sinks: sink_slice.as_ref().map(|s| s.as_slice()),
+                        ..dense_sh
+                    };
+                    let want = grouped(&gathered, 0, &with_sink, &q, serial);
+                    let mut got = vec![0.0f32; hd];
+                    attend_indexed(&q, &kv, 0, 0, sh.scale, &positions, sink, &mut got);
+                    assert_eq!(
+                        got.len(),
+                        want.len(),
+                        "hd={hd} {prec:?}: the row width changed"
+                    );
+                    for d in 0..hd {
+                        assert_eq!(
+                            got[d].to_bits(),
+                            want[d].to_bits(),
+                            "hd={hd} {prec:?} sink={sink:?} dim={d}"
+                        );
+                    }
+                }
+            }
+        }
+        // Indices must ascend strictly, and be inside the filled cache.
+        let sh = Shape {
+            n_head: 1,
+            n_kv_head: 1,
+            head_dim: 64,
+            nb: 1,
+            start_pos: 9,
+            scale: 0.125,
+            window: None,
+            sinks: None,
+            fast: None,
+        };
+        let (kv, q, _, _) = setup(KvPrec::F16, &sh, 1);
+        for bad in [&[3u32, 3][..], &[3u32, 1][..], &[10u32][..]] {
+            let mut out = vec![0.0f32; 64];
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    attend_indexed(&q, &kv, 0, 0, sh.scale, bad, None, &mut out);
+                }))
+                .is_err(),
+                "{bad:?} should be rejected"
+            );
         }
     }
 }

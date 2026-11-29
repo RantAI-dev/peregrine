@@ -42,7 +42,9 @@ pub(crate) struct AttnWeights {
 }
 
 /// One layer's attention: the norm, the projections, the per-head q/k norms and RoPE, the KV
-/// write, the attention, the output projection, and the residual.
+/// write, the attention and the output projection, leaving the post-attention residual to the
+/// caller: the families follow this with `norm::resid_norm_rows` for the next norm, which adds
+/// `st.xb2` in the same pass.
 ///
 /// The rows are `nb` wide: `d_model` for the residual, `q_dim` for the attention's output.
 #[cfg(any(
@@ -53,7 +55,7 @@ pub(crate) struct AttnWeights {
     feature = "arch-mistral3"
 ))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attention_rows(
+pub(crate) fn attention_rows_no_resid(
     w: &Weights,
     cfg: &Config,
     st: &mut State,
@@ -65,43 +67,105 @@ pub(crate) fn attention_rows(
     positions: &[usize],
     stats: &mut StepStats,
 ) {
+    attention_rows_inner(
+        w, cfg, st, caches, pool, l, li, nb, positions, stats, true, false,
+    );
+}
+
+/// As [`attention_rows_no_resid`], but also leaves the layer's own attention norm to the caller:
+/// dense has already fused the previous layer's post-FFN residual into it.
+#[cfg(any(
+    feature = "arch-llama",
+    feature = "arch-qwen",
+    feature = "arch-qwen3moe",
+    feature = "arch-phi3",
+    feature = "arch-mistral3"
+))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_rows_no_norm_no_resid(
+    w: &Weights,
+    cfg: &Config,
+    st: &mut State,
+    caches: &mut peregrine_core::model::Caches<'_>,
+    pool: &Pool,
+    l: &AttnWeights,
+    li: usize,
+    nb: usize,
+    positions: &[usize],
+    stats: &mut StepStats,
+) {
+    attention_rows_inner(
+        w, cfg, st, caches, pool, l, li, nb, positions, stats, false, false,
+    );
+}
+
+#[cfg(any(
+    feature = "arch-llama",
+    feature = "arch-qwen",
+    feature = "arch-qwen3moe",
+    feature = "arch-phi3",
+    feature = "arch-mistral3"
+))]
+#[allow(clippy::too_many_arguments)]
+fn attention_rows_inner(
+    w: &Weights,
+    cfg: &Config,
+    st: &mut State,
+    caches: &mut peregrine_core::model::Caches<'_>,
+    pool: &Pool,
+    l: &AttnWeights,
+    li: usize,
+    nb: usize,
+    positions: &[usize],
+    stats: &mut StepStats,
+    do_norm: bool,
+    do_resid: bool,
+) {
     // ---- the normed residual ----
     // On a fast-prompt pass whose Q/K/V group only uses the 8-bit form, interleave
     // each four-row group into `kq` inside this join, while the rows are in L1
-    // (X05). Every other pass keeps the ordinary norm + fill_form sequence.
+    // (X05). When the caller has already done the norm (T03's deferred residual),
+    // it also did this interleave, so the plan is read from the same activations.
     let qkv_plan =
         peregrine_core::blocks::linear::q8_prefill_plan(&[&l.wq, &l.wk, &l.wv], &st.acts[..nb], nb);
     let mut qkv_ready = false;
-    if let Some(padded) = qkv_plan {
-        peregrine_core::blocks::norm::norm_rows_q8_prefill(
-            w,
-            &l.attn_norm,
-            cfg.d_model,
-            cfg.eps,
-            &st.x,
-            &mut st.xb,
-            &mut st.acts,
-            &mut st.kq,
-            cfg.d_model,
-            padded,
-            nb,
-            pool,
-            stats,
-        );
-        qkv_ready = true;
+    if do_norm {
+        if let Some(padded) = qkv_plan {
+            peregrine_core::blocks::norm::norm_rows_q8_prefill(
+                w,
+                &l.attn_norm,
+                cfg.d_model,
+                cfg.eps,
+                &st.x,
+                &mut st.xb,
+                &mut st.acts,
+                &mut st.kq,
+                cfg.d_model,
+                padded,
+                nb,
+                pool,
+                stats,
+            );
+            qkv_ready = true;
+        } else {
+            peregrine_core::blocks::norm::norm_rows(
+                w,
+                &l.attn_norm,
+                cfg.d_model,
+                cfg.eps,
+                &st.x,
+                &mut st.xb,
+                &mut st.acts,
+                nb,
+                pool,
+                stats,
+            );
+        }
     } else {
-        peregrine_core::blocks::norm::norm_rows(
-            w,
-            &l.attn_norm,
-            cfg.d_model,
-            cfg.eps,
-            &st.x,
-            &mut st.xb,
-            &mut st.acts,
-            nb,
-            pool,
-            stats,
-        );
+        // The caller fused the previous layer's residual into this layer's norm
+        // and filled the activations; if that fill was the 8-bit one, `kq` already
+        // holds this group's interleaved rows.
+        qkv_ready = qkv_plan.is_some();
     }
     // ---- the queries, keys and values ----
     {
@@ -312,7 +376,7 @@ pub(crate) fn attention_rows(
             }
         });
     }
-    {
+    if do_resid {
         let xb2: &[f32] = &st.xb2;
         let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
         peregrine_core::prof::time(peregrine_core::prof::Slot::Resid, || {

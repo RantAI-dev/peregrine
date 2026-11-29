@@ -44,6 +44,17 @@ fn mixed() -> bool {
     *M.get_or_init(|| crate::options::get().mix)
 }
 
+/// Whether restoring a prefix is safe with this drafter attached (DFly2 KV Share).
+///
+/// A drafter that keeps its own taps, hidden rows, sparse indices or private KV
+/// state would be left describing positions the restored cache no longer holds;
+/// those requests still start at position 0. A KV-sharing drafter reads the
+/// target's cache itself, so there is no private state to invalidate.
+fn prefix_restorable_with(d: &dyn crate::draft::Drafter) -> bool {
+    let n = d.needs();
+    n.target_kv && !n.hidden && !n.taps && !n.sparse_indices && d.tap_layers().is_empty()
+}
+
 /// The prompt tokens one weight pass carries (`PEREGRINE_PREFILL_CHUNK`).
 ///
 /// The engine prefills a prompt in pieces of this size, so a long prompt is read in several passes.
@@ -78,6 +89,12 @@ pub const DEFAULT_MAX_SLOTS: usize = 4;
 /// became an option. The scratch holds the speculation's rows as well as the prompt's, so a narrower
 /// chunk must not narrow the drafts.
 const SCRATCH_CHUNK: usize = 64;
+
+/// The longest deterministic constrained span one forward pass fast-forwards (T07).
+///
+/// Sixteen rows stay inside the engine's scratch and bound the work a single
+/// slot can book in one pass without holding the other users up for long.
+const FORCED_RUN_MAX: usize = 16;
 
 /// A long prompt is prefetched in larger pieces than a short one (`LONG_PROMPT_CHUNK`).
 ///
@@ -433,6 +450,9 @@ struct Slot {
     /// The cache belongs to the caller, not to the engine: a conversation lends
     /// it for its turn and takes it back when the turn ends.
     owned_cache: bool,
+    /// The prompt's prefilled beginning has been offered to the prefix store already, so a
+    /// later step of this slot does not offer the same snapshot again.
+    prefix_saved: bool,
     /// S4.9j: the slots this slot's state is copied into once it has forwarded the group's shared
     /// beginning (it leads a decision request's questions). Empty for an ordinary slot.
     fork_to: Vec<SlotId>,
@@ -475,6 +495,35 @@ impl SlotConstraint {
     /// The allowed token ids for the current state.
     fn mask(&mut self) -> TokenMask {
         self.vocab.allowed(&self.matcher, &self.ends)
+    }
+
+    /// Up to `max_run` tokens the constraint currently forces, in order (T07).
+    ///
+    /// A state whose mask has exactly one bit gives the sampler no choice:
+    /// every draw from it is that token, greedy or not. The matcher is walked
+    /// on a **clone**, so a run that stops early (a choice, an end token, a
+    /// byte the grammar rejects) leaves the slot's own state exactly as it was;
+    /// `account` advances the real one as the tokens are emitted.
+    fn forced_run(&mut self, max_run: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(max_run.min(FORCED_RUN_MAX));
+        let mut next = self.matcher.clone();
+        for _ in 0..max_run.min(FORCED_RUN_MAX) {
+            let mask = self.vocab.allowed(&next, &self.ends);
+            let Some(tok) = mask.single() else {
+                break;
+            };
+            // An end token stops the turn: it is emitted by the sampler, never
+            // fed as the anchor of another forced row.
+            if self.ends.contains(&tok) {
+                break;
+            }
+            let bytes = self.vocab.token_bytes(tok);
+            if next.advance_bytes(bytes).is_err() {
+                break;
+            }
+            out.push(tok);
+        }
+        out
     }
 }
 
@@ -607,6 +656,12 @@ pub struct Engine {
     /// marked so the matrix dispatch reads the Q4_K/Q6_K weights from the resident
     /// 8-bit form; generated rows, embeddings, rerank and decisions stay exact.
     fast_prompt: bool,
+    /// Constrained decoding's deterministic forced-token fast-forward (T07).
+    ///
+    /// On by default: a span of single-bit masks is fed in one multi-row pass.
+    /// The setter is for A/B tests that compare it against the original path;
+    /// neither path changes the tokens drawn.
+    constrain_fast_forward: bool,
     /// An opt-in whole-chunk prefill backend (ADR 0009). `None` — the default —
     /// leaves the CPU forward path untouched, so a default engine is bit-identical.
     /// The trait lives in `crate::offload` so `peregrine-core` needs no NPU dep.
@@ -657,6 +712,9 @@ pub struct Engine {
     /// The proposal the drafter writes into: the engine's own buffer, reused,
     /// so a draft costs no allocation.
     proposal: crate::draft::Proposal,
+    /// A caller-built drafter for the next admitted slot (DFly2 experiments and
+    /// tests). `None` for ordinary requests, which pick one from `SlotCfg`.
+    next_drafter: Option<(Box<dyn crate::draft::Drafter>, usize)>,
     /// The verification pass's own rows: the anchor and the drafted tokens,
     /// their positions and the rows that want logits. The engine's buffers,
     /// reused.
@@ -972,6 +1030,7 @@ impl Engine {
             wide_chunk,
             pass_rows: budget_rows,
             fast_prompt: crate::options::get().fast_prompt,
+            constrain_fast_forward: true,
             prefill_offload: None,
             fast_rows: Vec::new(),
             work_cache_bytes,
@@ -996,6 +1055,7 @@ impl Engine {
             vcost: crate::draft::VerifyCost::default(),
             max_logit_rows,
             proposal: crate::draft::Proposal::default(),
+            next_drafter: None,
             v_toks: Vec::new(),
             v_pos: Vec::new(),
             v_want: Vec::new(),
@@ -1018,6 +1078,25 @@ impl Engine {
     /// exact kernels whatever this says.
     pub fn set_fast_prompt(&mut self, on: bool) {
         self.fast_prompt = on;
+    }
+
+    /// Give the next admitted slot a caller-built drafter (DFly2 KV Share).
+    ///
+    /// Ordinary requests choose theirs through [`SlotCfg::drafter`]; this is
+    /// the hook for a caller that builds its own drafter and needs it in place
+    /// *before* the prefix store is consulted at admission. The depth is how
+    /// many tokens the engine may ask it for (0: let the drafter decide).
+    pub fn set_next_drafter(&mut self, drafter: Box<dyn crate::draft::Drafter>, depth: usize) {
+        self.next_drafter = Some((drafter, depth));
+    }
+
+    /// Turn constrained decoding's forced-token fast-forward on or off (T07).
+    ///
+    /// On by default. The off path is the original one-row-at-a-time sampler;
+    /// both paths emit the same tokens (the sampler has no choice when one bit
+    /// is set), which is what the A/B tests pin.
+    pub fn set_constrained_fast_forward(&mut self, on: bool) {
+        self.constrain_fast_forward = on;
     }
 
     /// Attach an opt-in prefill offload backend (ADR 0009).
@@ -1568,8 +1647,9 @@ impl Engine {
         // cover everything before it. A group's leader may only restore what the whole group shares.
         let cap = forking.map_or(prompt.len() - 1, |f| f.at);
         // The drafter the slot asks for, built for this slot. It is built
-        // before the prefix store is consulted: a drafter's corpus and context
-        // start at position 0, so a restored prefix would leave them short.
+        // before the prefix store is consulted: a drafter with private state
+        // starts at position 0, so a restored prefix would leave that state
+        // short. A KV-sharing drafter has none, and may reuse the prefix.
         let asked = match self.make_asked_drafter(&cfg.drafter) {
             Ok(d) => d,
             Err(e) => return self.refuse(prompt, cache, e),
@@ -1624,7 +1704,11 @@ impl Engine {
             // S4.9j: a group's follower forwards nothing of its own: its leader forwards the shared
             // beginning and the state is copied in at `fork_at`.
             0
-        } else if asked.is_some() || matches!(want, Want::Pooled(_) | Want::Head) {
+        } else if asked
+            .as_ref()
+            .is_some_and(|(d, _)| !prefix_restorable_with(d.as_ref()))
+            || matches!(want, Want::Pooled(_) | Want::Head)
+        {
             // A pooled or head slot starts at position 0: `Mean` needs every row of the text,
             // and a head reads row 0 of the text (or its mean), so a restored prefix would
             // leave rows uncomputed.
@@ -1743,6 +1827,7 @@ impl Engine {
             decode_s: 0.0,
             pen,
             owned_cache: given,
+            prefix_saved: false,
             fork_to: Vec::new(),
             fork_at: forking.map_or(0, |f| f.at),
             fork_wait: forking.is_some_and(|f| f.wait),
@@ -1768,7 +1853,10 @@ impl Engine {
     /// `None` when the slot asks for none. `Err` when the request cannot be
     /// served: a drafter a hybrid model cannot use, or a drafter directory that
     /// does not load.
-    fn make_asked_drafter(&self, choice: &DrafterChoice) -> Result<AskedDrafter, String> {
+    fn make_asked_drafter(&mut self, choice: &DrafterChoice) -> Result<AskedDrafter, String> {
+        if let Some(d) = self.next_drafter.take() {
+            return Ok(Some(d));
+        }
         match choice {
             DrafterChoice::None => Ok(None),
             DrafterChoice::Suffix { min_order, max_len } => {
@@ -2051,6 +2139,45 @@ impl Engine {
         self.prefixes.insert(tokens, snap);
     }
 
+    /// Offer a slot's prefilled prompt to the prefix store at once, rather than waiting for the
+    /// slot to finish: a request admitted while this one is still decoding can then restore the
+    /// beginning instead of prefilling it again. The completion-time [`Self::keep_prefix`] still
+    /// runs unchanged and keeps the longer, decode-extended cache.
+    fn keep_prefill_prefix(&mut self, i: usize) {
+        if self.prefixes.budget() == 0 {
+            return;
+        }
+        let budget = self.prefixes.budget();
+        let (n, snap) = {
+            let s = &self.slots[i];
+            if s.prefix_saved || s.owned_cache || s.want.pooling().is_some() || !s.wants_tokens() {
+                return;
+            }
+            // A hybrid snapshot carries the recurrent state after its own length, and a forked
+            // group keeps its shared beginning once at the fork (S4.9j).
+            if s.kv.has_recurrent() && s.fork_at > 0 {
+                return;
+            }
+            if s.fed < s.prefill_len() {
+                return;
+            }
+            let n = s.fed.min(s.prompt.len()).min(s.kv.filled());
+            if n < crate::prefix::MIN_PREFIX {
+                return;
+            }
+            if self.prefixes.covers(&s.prompt[..n]) || s.kv.snapshot_bytes(n) > budget {
+                (n, None)
+            } else {
+                (n, Some(s.kv.snapshot(n)))
+            }
+        };
+        if let Some(snap) = snap {
+            self.prefixes
+                .insert(self.slots[i].prompt[..n].to_vec(), snap);
+        }
+        self.slots[i].prefix_saved = true;
+    }
+
     /// S4.9j: copy a decision group's shared state from its leader into the question slots that wait
     /// for it.
     ///
@@ -2137,6 +2264,131 @@ impl Engine {
         )
     }
 
+    /// One pass over a deterministic constrained span (T07).
+    ///
+    /// When the matcher's current state allows exactly one token, the sampler
+    /// has no choice: greedy and `temperature > 0` both draw that token, and
+    /// the position-keyed RNG is not consulted. A run of those tokens can be
+    /// fed in one multi-row pass — row `i` feeds the token emitted by step
+    /// `i−1`, and the last row's logits are what would have produced the
+    /// run's last token. Every token is then accounted for with [`Self::account`],
+    /// exactly as a plain step would: positions, stop words, the UTF-8 stream,
+    /// the matcher, the counts and the *next* draw's `position_key(seed, turn,
+    /// pos + 1)` all advance by the same number of steps as without this pass.
+    ///
+    /// Only a lone, unconstrained-by-drafter, non-logprobs slot takes it; a
+    /// batched pass or a speculative one keeps the original path untouched.
+    fn forced_forward_step(&mut self) -> Option<Vec<Emission>> {
+        if !self.constrain_fast_forward || self.slots.len() != 1 {
+            return None;
+        }
+        let s = &self.slots[0];
+        if !s.ready() || s.drafter.is_some() || s.cfg.logprobs || s.constraint.is_none() {
+            return None;
+        }
+        let run = {
+            let c = self.slots[0]
+                .constraint
+                .as_mut()
+                .expect("the slot has a constraint");
+            c.forced_run(FORCED_RUN_MAX)
+        };
+        if run.len() < 2 {
+            return None;
+        }
+        let (pos, produced) = (self.slots[0].pos, self.slots[0].produced);
+        // The last emitted token must still have a budget and a cache position
+        // to be fed on the next step, or the request would finish here and the
+        // ordinary path would not have drawn the rows we are about to feed.
+        let budget = self.slots[0].cfg.max_tokens.saturating_sub(produced + 1);
+        let room = self.max_ctx.saturating_sub(pos).saturating_sub(2);
+        // Only one logits row is requested below (the last one), so the
+        // engine's logits scratch needs no more than the usual single row.
+        let n = run.len().min(budget).min(room);
+        if n < 2 {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let before = self.stats;
+        let anchor = self.slots[0].next;
+        // The rows fed are the previous emission and all but the last forced
+        // token; the last row's logits are the ones that would have produced
+        // the last forced token.
+        self.v_toks.clear();
+        self.v_pos.clear();
+        self.v_want.clear();
+        self.v_map.clear();
+        self.v_toks.push(anchor);
+        self.v_pos.push(pos);
+        for (i, &tok) in run.iter().take(n - 1).enumerate() {
+            self.v_toks.push(tok);
+            self.v_pos.push(pos + 1 + i);
+        }
+        self.v_want.push(n - 1);
+        self.v_map.extend(std::iter::repeat_n(0, n));
+        let pool = self.pool1.as_ref().unwrap_or(&self.pool);
+        self.state.want_hidden = false;
+        self.state.label_rows.clear();
+        self.state.label_ids.clear();
+        self.state.label_out.clear();
+        let r = {
+            let mut refs: Vec<Option<&mut KvCache>> =
+                self.slots.iter_mut().map(|s| Some(&mut s.kv)).collect();
+            let mut caches = [refs[0].take().expect("slot 0's cache")];
+            self.model.forward_rows(
+                &mut self.state,
+                &mut Caches::Mapped(&mut caches, &self.v_map),
+                pool,
+                &self.v_toks,
+                &self.v_pos,
+                &self.v_want,
+                &mut self.stats,
+            )
+        };
+        if let Err(e) = r {
+            let id = self.slots[0].id;
+            self.slots.clear();
+            return Some(vec![Emission {
+                slot: id,
+                token: 0,
+                text: String::new(),
+                logprob: 0.0,
+                finish: Some(Finish::Error(e)),
+                cost: None,
+                embedding: None,
+                label_logits: None,
+                head: None,
+            }]);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let share = secs / n as f64;
+        let mut out = Vec::with_capacity(n);
+        for (row, &tok) in run.iter().take(n).enumerate() {
+            let fed = if row == 0 { anchor } else { run[row - 1] };
+            out.push(self.account(0, row, fed, tok, 0.0, share));
+            if out.last().is_some_and(|e: &Emission| e.finish.is_some()) {
+                break;
+            }
+        }
+        self.reap(&out);
+        self.vcost.observe(n, secs);
+        self.decode_steps += 1;
+        self.decode_rows += out.len() as u64;
+        if self.park > 0 {
+            self.park -= 1;
+        }
+        self.steps += 1;
+        self.last_step = StepReport {
+            stats: self.stats.since(&before),
+            secs: t0.elapsed().as_secs_f64(),
+            rows: n,
+            tokens: out.len(),
+            drafted: 0,
+            accepted: 0,
+        };
+        Some(out)
+    }
+
     /// One scheduler iteration. Mixed (the default): one token for every ready user and, in the same weight pass,
     /// up to `PEREGRINE_PREFILL_CHUNK` prompt tokens of the users still being prefilled (Sarathi-Serve's stall-free batching:
     /// nobody's decode waits behind a prompt, and the pass reads the weights once for both). `PEREGRINE_MIX=0`
@@ -2148,6 +2400,9 @@ impl Engine {
         }
         if self.model.causality() == crate::arch::Causality::Bidirectional {
             return self.bidirectional_step();
+        }
+        if let Some(out) = self.forced_forward_step() {
+            return out;
         }
         if mixed() {
             return self.mixed_step();
@@ -2573,17 +2828,22 @@ impl Engine {
         let mut pooled_out: Vec<Emission> = Vec::new();
         for (k, &(i, take, row0)) in pre.iter().enumerate() {
             let last = self.slots[i].prefill_len();
-            let s = &mut self.slots[i];
-            s.fed += take;
-            s.prefilled += take;
-            s.pos = s.fed;
-            s.prefill_s += elapsed * take as f64 / rows;
-            if s.wants_tokens() && s.ready() {
-                s.next = s.prompt[last];
-            }
-            if s.fed < s.prefill_len() {
+            let completed = {
+                let s = &mut self.slots[i];
+                s.fed += take;
+                s.prefilled += take;
+                s.pos = s.fed;
+                s.prefill_s += elapsed * take as f64 / rows;
+                if s.wants_tokens() && s.ready() {
+                    s.next = s.prompt[last];
+                }
+                s.fed >= s.prefill_len()
+            };
+            if !completed {
                 continue;
             }
+            self.keep_prefill_prefix(i);
+            let s = &mut self.slots[i];
             let vector = s.want.pooling().map(|pooling| {
                 let base = row0 * d_model;
                 s.pool_finish(
@@ -2747,16 +3007,23 @@ impl Engine {
         } else {
             None
         };
-        let s = &mut self.slots[i];
-        s.fed += take;
-        s.prefilled += take;
-        s.pos = s.fed;
-        s.prefill_s += secs;
-        if s.wants_tokens() && s.ready() {
-            s.next = s.prompt[last];
+        let completed = {
+            let s = &mut self.slots[i];
+            s.fed += take;
+            s.prefilled += take;
+            s.pos = s.fed;
+            s.prefill_s += secs;
+            if s.wants_tokens() && s.ready() {
+                s.next = s.prompt[last];
+            }
+            s.fed >= s.prefill_len()
+        };
+        if completed {
+            self.keep_prefill_prefix(i);
         }
         let mut out = Vec::new();
-        if s.fed >= s.prefill_len() {
+        if completed {
+            let s = &mut self.slots[i];
             let vector = pooling.map(|pooling| {
                 s.pool_finish(&self.state.hidden[..take * d_model], d_model, pooling)
             });
@@ -3209,7 +3476,14 @@ impl Engine {
         // 12-core / 24-thread host this step ran 5-6x slower than plain
         // decode).
         let pool = self.pool1.as_ref().unwrap_or(&self.pool);
-        d.propose(anchor, pos, k_max, pool, &mut pick, &mut self.proposal);
+        // DFly2 KV Share: a drafter that asked for the target's cache reads it
+        // here. The engine passes no sparse indices yet; a drafter that needs
+        // them cannot restore a prefix (see `prefix_restorable_with`).
+        let ctx = crate::draft::DraftContext {
+            kv: d.needs().target_kv.then_some(&s.kv),
+            sparse_indices: None,
+        };
+        d.propose_with_ctx(anchor, pos, k_max, pool, &mut pick, &mut self.proposal, ctx);
         let n = self.proposal.toks.len();
         // The drafter's own policy first: an exact count (the DSpark head
         // under `PEREGRINE_DSPARK_K`) is measured, not priced.

@@ -99,18 +99,57 @@ impl GptOss {
             )));
         }
 
+        // With no tapped layer, a layer's post-expert residual has no observer before the
+        // next layer's attention norm, so the add is deferred into that norm. `copy_tap` must
+        // still see the finished residual stream, so a tapped pass keeps both adds standalone.
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             // ---- the attention's norm ----
-            // Fold the Q/K/V group's q8 fill into this norm's join on a
-            // fast-prompt pass (X05 B). `q8_prefill_plan` refuses any group with
-            // a LittleBit member, so a hybrid sidecar keeps its own float path.
+            // Fold the Q/K/V group's q8 fill into this norm's join on a fast-prompt
+            // pass (X05 B); `q8_prefill_plan` refuses any group with a LittleBit
+            // member, so a hybrid sidecar keeps its own float path. T03's deferred
+            // post-expert residual is fused into the same join when it is pending.
             let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
                 &[&l.wq, &l.wk, &l.wv],
                 &st.acts[..nb],
                 nb,
             );
             let mut qkv_ready = false;
-            if let Some(padded) = qkv_plan {
+            if pending_resid {
+                if let Some(padded) = qkv_plan {
+                    peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
+                        w,
+                        &l.attn_norm,
+                        dm,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        &mut st.kq,
+                        dm,
+                        padded,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                    qkv_ready = true;
+                } else {
+                    peregrine_core::blocks::norm::resid_norm_rows(
+                        w,
+                        &l.attn_norm,
+                        dm,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                }
+            } else if let Some(padded) = qkv_plan {
                 peregrine_core::blocks::norm::norm_rows_q8_prefill(
                     w,
                     &l.attn_norm,
@@ -141,6 +180,7 @@ impl GptOss {
                     stats,
                 );
             }
+            pending_resid = false;
             // ---- the queries, keys and values ----
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
@@ -307,17 +347,15 @@ impl GptOss {
                     }
                 }
             }
-            for i in 0..nb * dm {
-                st.x[i] += st.xb2[i];
-            }
-
             // ---- the norm the experts see, and the experts ----
-            peregrine_core::blocks::norm::norm_rows(
+            // The attention output's residual add and this norm share one pass.
+            peregrine_core::blocks::norm::resid_norm_rows(
                 w,
                 &l.post_norm,
                 dm,
                 cfg.eps,
-                &st.x,
+                &mut st.x,
+                &st.xb2,
                 &mut st.xb,
                 &mut st.acts,
                 nb,
@@ -364,8 +402,14 @@ impl GptOss {
                     stats,
                 );
             }
-            for i in 0..nb * dm {
-                st.x[i] += st.xb2[i];
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.xb2` while it normalises; nothing
+                // between here and there reads `st.x`.
+                pending_resid = true;
+            } else {
+                for i in 0..nb * dm {
+                    st.x[i] += st.xb2[i];
+                }
             }
             crate::layer::copy_tap(st, cfg, li, nb);
         }

@@ -746,31 +746,49 @@ impl Qwen35 {
                     }
                 }
             }
-            for i in 0..nb * d {
-                x[i] += xb2[i];
-            }
-
             // ---- feed-forward ----
-            // `post_norm` feeds the gate+up group; fold that group's fill into
-            // the norm's join on a plain fast-prompt pass (X05 c).
+            // `post_norm` feeds the gate+up group; on a plain fast-prompt pass
+            // (X05 c) its fill shares the join with T03's post-mixer residual add.
+            // A rotated file keeps the pre-rotation norm: its `RowPrep` is a `Sync`
+            // closure and cannot add into the residual stream in place.
             let gu_plan = self.plain_plan(&[&l.gate, &l.up], &acts[..nb], nb);
-            if let Some(padded) = gu_plan {
-                blocks::norm::norm_rows_q8_prefill(
-                    w,
-                    &l.post_norm,
-                    d,
-                    c.eps,
-                    &x[..],
-                    &mut xb[..],
-                    &mut acts[..],
-                    kq,
-                    d,
-                    padded,
-                    nb,
-                    pool,
-                    stats,
-                );
+            if self.rot.is_none() {
+                if let Some(padded) = gu_plan {
+                    blocks::norm::resid_norm_rows_q8_prefill(
+                        w,
+                        &l.post_norm,
+                        d,
+                        c.eps,
+                        x,
+                        xb2,
+                        xb,
+                        acts,
+                        kq,
+                        d,
+                        padded,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                } else {
+                    blocks::norm::resid_norm_rows(
+                        w,
+                        &l.post_norm,
+                        d,
+                        c.eps,
+                        x,
+                        xb2,
+                        xb,
+                        acts,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                }
             } else {
+                for i in 0..nb * d {
+                    x[i] += xb2[i];
+                }
                 let nw: &TensorInfo = &l.post_norm;
                 let pre = |b: usize, row: &mut [f32]| {
                     blocks::norm::rmsnorm_into(w, nw, c.eps, &x[b * d..(b + 1) * d], row)

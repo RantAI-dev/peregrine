@@ -625,6 +625,10 @@ fn add_bias(out: &mut [f32], dim: usize, nb: usize, bias: &[f32]) {
 /// (`S4.9r`): rows are independent, so which thread computes a row cannot change its
 /// bits. The bias walk and the residual walk are the same memory (S4.9h); a projection
 /// whose bias is all zero skips the bias add, as [`add_bias`] does, so a `-0.0` stays.
+///
+/// Kept with X05's dynamic row scheduling even though this branch's T03 fused
+/// `resid_layer_norm_rows_fill` now performs the add at those call sites.
+#[allow(dead_code)]
 fn add_bias_residual_par(
     pool: &Pool,
     stats: &mut StepStats,
@@ -1135,23 +1139,18 @@ impl Architecture for Bert {
                 &mut st.kq,
                 |_, _| {},
             );
-            add_bias_residual_par(
+            // The attention bias+residual and the norm share one pass (T03); the
+            // add keeps its `(v + bias) + residual` order, so no bit changes.
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.x[..nb * dm],
-                &l.bo,
                 dm,
-                nb,
-            );
-            layer_norm_rows_fill(
-                pool,
-                stats,
-                &mut st.xb2,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.x[..nb * dm],
+                Some(&l.bo),
                 &l.attn_norm_w,
                 &l.attn_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.xb,
                 &mut st.acts,
@@ -1199,25 +1198,19 @@ impl Architecture for Bert {
                     &mut st.kq,
                 );
             }
-            add_bias_residual_par(
-                pool,
-                stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.xb[..nb * dm],
-                &l.down_b,
-                dm,
-                nb,
-            );
             // The layer's output is its normalised value: the next layer applies no
             // pre-norm, so `st.x` and the activation rows are its input directly.
-            layer_norm_rows_fill(
+            // The down bias+residual and this norm share one pass (T03).
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2,
+                dm,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.xb[..nb * dm],
+                Some(&l.down_b),
                 &l.out_norm_w,
                 &l.out_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.x,
                 &mut st.acts,

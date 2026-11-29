@@ -21,7 +21,10 @@ use crate::blocks::ffn::{
     gelu_rows_q8_prefill, swiglu_oai_rows, swiglu_oai_rows_q8_prefill, swiglu_rows,
     swiglu_rows_q8_prefill,
 };
-use crate::blocks::linear::{matmul_group, matmul_group_kq_ready, q8_prefill_plan_tensors, MatJob};
+use crate::blocks::linear::{
+    matmul_decode_multi, matmul_group, matmul_group_kq_ready, q8_prefill_plan_tensors, MatJob,
+    MAX_GROUP_JOBS,
+};
 use crate::blocks::norm::quant_rows_q8_prefill;
 use crate::blocks::par::{for_row_chunks_2, row_sched, OutPtr};
 use crate::gguf::TensorInfo;
@@ -33,6 +36,11 @@ use crate::quant::QuantAct;
 /// it, so a row whose experts all score near zero cannot divide by zero
 /// (`src/llama-graph.cpp:2381`).
 const MIN_F16_NORMAL: f32 = 6.103_515_6e-5;
+
+/// Experts a decode row can fuse into one gate+up matmul group: each gated expert needs two jobs
+/// (gate and up), and `matmul_group` takes at most `MAX_GROUP_JOBS` of them. Larger `k` keeps the
+/// general per-expert path.
+const MAX_FUSED_EXPERTS: usize = MAX_GROUP_JOBS / 2;
 
 /// How the router turns its scores into the experts' weights.
 ///
@@ -322,8 +330,10 @@ fn gelu_rows(
 ///
 /// The expert's weights must be a whole number of blocks, or the view would not start on a block
 /// boundary; a file that fails this is refused (the caller turns the error into a load failure).
-/// The view is never repacked into the tile store: the LittleBit sidecar must not touch the expert
-/// tensors.
+/// A family that takes the expert packs ([`crate::arch::Family::packs_experts`], or a test that
+/// forces them) stores the whole bank in the k-quant / float packs; the bank carries its first
+/// expert's offset, and each view computes its own from it (T05). The LittleBit sidecar never
+/// touches the expert tensors.
 pub fn expert_view(t: &TensorInfo, e: usize) -> Result<TensorInfo, String> {
     if t.dims.len() != 3 {
         return Err(format!(
@@ -356,6 +366,10 @@ pub fn expert_view(t: &TensorInfo, e: usize) -> Result<TensorInfo, String> {
         let stride = peregrine_kernels::fpack::packed_len(kind, rows as usize, cols as usize);
         base + e * stride
     });
+    // The bank's `kq_off` is its first expert's offset; one expert's tiles are a
+    // whole number of tile groups, so the stride is exact and expert e's tiles can
+    // never overlap expert e-1's (T05).
+    let kq = t.kq_off.map(|base| base + e * crate::kq::expert_len(t));
     Ok(TensorInfo {
         name: format!("{}[{e}]", t.name),
         dims: vec![cols, rows],
@@ -363,7 +377,7 @@ pub fn expert_view(t: &TensorInfo, e: usize) -> Result<TensorInfo, String> {
         offset: t.offset + e as u64 * bytes,
         tile_off: None,
         q8_off: None,
-        kq_off: None,
+        kq_off: kq,
         fp_off: fp,
         fp_kind: t.fp_kind,
     })
@@ -425,10 +439,9 @@ pub struct MoeScratch {
     group_off: Vec<u32>,
     /// The cursor each expert's group is filled at: `n_expert` entries.
     group_at: Vec<u32>,
-    /// The gathered rows of one expert's group: `[nb][d_model]`.
-    gathered: Vec<f32>,
-    /// One expert's gate and up projections: `[nb][n_ff]`. The SwiGLU takes the gate in place,
-    /// so the buffer ends up holding the feed-forward's intermediate.
+    /// The gate and up projections: `[rows][n_ff]`. The SwiGLU takes the gate in place, so the
+    /// buffer ends up holding the feed-forward's intermediate. On decode (`nb == 1`) all `n_used`
+    /// experts' projections are computed in one group, so there are `n_used` rows at once.
     gate: Vec<f32>,
     up: Vec<f32>,
     /// One expert's down projection: `[nb][d_model]`.
@@ -436,9 +449,15 @@ pub struct MoeScratch {
     /// Every row's expert outputs, in slot order: `[nb][n_used][d_model]`. The weighted sum reads
     /// them in that order, so the result cannot depend on the order the experts ran in.
     slots: Vec<f32>,
-    /// The quantised activations: the rows (width `d_model`) and the expert intermediates
-    /// (width `n_ff`).
+    /// The input rows quantised once (width `d_model`), shared by the router and every expert.
+    in_acts: Vec<QuantAct>,
+    /// Float scratch for the fused quantise-to-q8 fills (X05 c): a read-through copy of
+    /// the selected rows before they are quantised into `acts`. Sized once, never per token.
+    gathered: Vec<f32>,
+    /// The gathered group's activations (width `d_model`): a copy of the selected rows'
+    /// `in_acts`, so an expert's matmul reads one contiguous group.
     acts: Vec<QuantAct>,
+    /// The expert intermediates (width `n_ff`), one row per in-flight expert projection.
     acts_ffn: Vec<QuantAct>,
     /// The interleaved k-quant activation (S3.4). The experts' matrices are
     /// three-dimensional and are not repacked, so this stays empty: it is here
@@ -455,6 +474,9 @@ impl MoeScratch {
         d_model: usize,
         n_ff: usize,
     ) -> MoeScratch {
+        // Decode fuses every selected expert's projection into one matmul group, so the gate,
+        // up and intermediate buffers need `n_used` rows at once rather than just `nb`.
+        let ffn_rows = nb.max(n_used);
         MoeScratch {
             router: vec![0.0; nb * n_expert],
             ids: vec![0; nb * n_used],
@@ -463,13 +485,16 @@ impl MoeScratch {
             group_slot: vec![0; nb * n_used],
             group_off: vec![0; n_expert + 1],
             group_at: vec![0; n_expert],
-            gathered: vec![0.0; nb * d_model],
-            gate: vec![0.0; nb * n_ff],
-            up: vec![0.0; nb * n_ff],
+            gate: vec![0.0; ffn_rows * n_ff],
+            up: vec![0.0; ffn_rows * n_ff],
             down: vec![0.0; nb * d_model],
             slots: vec![0.0; nb * n_used * d_model],
+            in_acts: (0..nb).map(|_| QuantAct::with_capacity(d_model)).collect(),
+            gathered: vec![0.0; nb * d_model],
             acts: (0..nb).map(|_| QuantAct::with_capacity(d_model)).collect(),
-            acts_ffn: (0..nb).map(|_| QuantAct::with_capacity(n_ff)).collect(),
+            acts_ffn: (0..ffn_rows)
+                .map(|_| QuantAct::with_capacity(n_ff))
+                .collect(),
             kq: peregrine_kernels::kq::KqActs::default(),
         }
     }
@@ -478,7 +503,12 @@ impl MoeScratch {
 impl MoeScratch {
     /// Keep each activation row's f32 values for F32/F16/BF16 expert matrices (see `QuantAct::keep_f32`).
     pub fn set_keep_f32(&mut self, on: bool) {
-        for a in self.acts.iter_mut().chain(self.acts_ffn.iter_mut()) {
+        for a in self
+            .in_acts
+            .iter_mut()
+            .chain(self.acts.iter_mut())
+            .chain(self.acts_ffn.iter_mut())
+        {
             a.keep_f32 = on;
         }
     }
@@ -541,17 +571,18 @@ pub fn moe_ffn(
         "a row cannot use more experts than there are"
     );
 
-    // 1. the router. The rows are quantised once, as they are for every other matmul.
-    // A fast-prompt pass whose router has a resident 8-bit form folds that form's
-    // fill into this quantise pass (X05 c), exactly as the dense layers do. The
-    // fused driver needs a mutable float scratch; `gathered` is free until the
+    // 1. the router. The input rows are quantised once here (T01); every expert
+    // reuses the same bytes instead of re-running `fill` for each of its selected
+    // rows. A fast-prompt pass whose router has a resident 8-bit form folds that
+    // form's fill into this quantise pass (X05 c), exactly as the dense layers do.
+    // The fused driver needs a mutable float scratch; `gathered` is free until the
     // expert loop below, so it serves as the read-through copy of `x` here.
     let router_plan = q8_prefill_plan_tensors(&[mw.router], &scratch.acts[..nb], nb);
     if let Some(padded) = router_plan {
         scratch.gathered[..nb * d_model].copy_from_slice(&x[..nb * d_model]);
         quant_rows_q8_prefill(
             &mut scratch.gathered[..nb * d_model],
-            &mut scratch.acts,
+            &mut scratch.in_acts,
             &mut scratch.kq,
             d_model,
             padded,
@@ -561,7 +592,7 @@ pub fn moe_ffn(
         );
     } else {
         for b in 0..nb {
-            scratch.acts[b].fill(&x[b * d_model..(b + 1) * d_model]);
+            scratch.in_acts[b].fill(&x[b * d_model..(b + 1) * d_model]);
         }
     }
     {
@@ -571,9 +602,25 @@ pub fn moe_ffn(
             rows: None,
         }];
         if router_plan.is_some() {
-            matmul_group_kq_ready(w, &jobs, &scratch.acts[..nb], nb, pool, st, &mut scratch.kq);
+            matmul_group_kq_ready(
+                w,
+                &jobs,
+                &scratch.in_acts[..nb],
+                nb,
+                pool,
+                st,
+                &mut scratch.kq,
+            );
         } else {
-            matmul_group(w, &jobs, &scratch.acts[..nb], nb, pool, st, &mut scratch.kq);
+            matmul_group(
+                w,
+                &jobs,
+                &scratch.in_acts[..nb],
+                nb,
+                pool,
+                st,
+                &mut scratch.kq,
+            );
         }
     }
 
@@ -611,6 +658,191 @@ pub fn moe_ffn(
         }
     }
 
+    // 3d. Decode (nb == 1): every selected expert reads the same one activation row, so all `k`
+    //     projections share a single matmul fork–join. A gated expert needs two jobs (gate and up);
+    //     a GELU expert has no gate and needs only its up projection. The routing already left the
+    //     selected experts in slot order in `scratch.ids[0..k]`, so no counting sort is needed.
+    //     `down` reads a *different* intermediate per slot, so T02b runs all `k` of them
+    //     through `matmul_decode_multi`: one pool job, with each job given its own slot's
+    //     one activation row.
+    if nb == 1 && k <= MAX_FUSED_EXPERTS {
+        let ffn = n_ff;
+        let gated = !mw.gate.is_empty();
+        let stride = if gated { 2 } else { 1 };
+        let n_jobs = k * stride;
+
+        // Hand each expert a disjoint slice of the gate/up buffers. `split_at_mut` keeps this
+        // entirely safe; the resulting views are `Copy`, like `MatJob` itself. A gate-less (GELU)
+        // bank leaves `gate_out` empty and never reads it.
+        let mut u_rest = &mut scratch.up[..k * ffn];
+        let mut gate_out = [None; MAX_FUSED_EXPERTS];
+        let mut up_out = [None; MAX_FUSED_EXPERTS];
+        if gated {
+            let mut g_rest = &mut scratch.gate[..k * ffn];
+            for s in 0..k {
+                let (g, tail) = g_rest.split_at_mut(ffn);
+                g_rest = tail;
+                gate_out[s] = Some(OutPtr::new(g));
+            }
+        }
+        for s in 0..k {
+            let (u, tail) = u_rest.split_at_mut(ffn);
+            u_rest = tail;
+            up_out[s] = Some(OutPtr::new(u));
+        }
+
+        // `MatJob` is `Copy`, so one real job seeds the stack array and every entry is then
+        // overwritten with its own expert's matrix and output. No heap allocation, no `unsafe`.
+        let first = if gated {
+            MatJob {
+                w: &mw.gate[scratch.ids[0] as usize],
+                out: gate_out[0].unwrap(),
+                rows: None,
+            }
+        } else {
+            MatJob {
+                w: &mw.up[scratch.ids[0] as usize],
+                out: up_out[0].unwrap(),
+                rows: None,
+            }
+        };
+        let mut jobs = [first; MAX_GROUP_JOBS];
+        for s in 0..k {
+            let e = scratch.ids[s] as usize;
+            let j = s * stride;
+            if gated {
+                jobs[j] = MatJob {
+                    w: &mw.gate[e],
+                    out: gate_out[s].unwrap(),
+                    rows: None,
+                };
+            }
+            jobs[j + if gated { 1 } else { 0 }] = MatJob {
+                w: &mw.up[e],
+                out: up_out[s].unwrap(),
+                rows: None,
+            };
+        }
+        matmul_group(
+            w,
+            &jobs[..n_jobs],
+            &scratch.in_acts[..1],
+            1,
+            pool,
+            st,
+            &mut scratch.kq,
+        );
+
+        // Each slot's biases come from the expert that slot selected (the same loop order as the
+        // general path). A GELU expert has no gate bias.
+        if let Some(bias) = mw.expert_bias {
+            for s in 0..k {
+                let e = &bias[scratch.ids[s] as usize];
+                let up = &mut scratch.up[s * ffn..(s + 1) * ffn];
+                if gated {
+                    let gate = &mut scratch.gate[s * ffn..(s + 1) * ffn];
+                    for i in 0..ffn {
+                        gate[i] += e.gate[i];
+                    }
+                }
+                for i in 0..ffn {
+                    up[i] += e.up[i];
+                }
+            }
+        }
+
+        // The activation is element-wise per row, so one call over all `k` slots is bit-identical
+        // to `k` calls of one row — and it parallelises across the selected experts.
+        match mw.act {
+            MoeAct::SwiGLU => swiglu_rows(
+                ffn,
+                &mut scratch.gate[..k * ffn],
+                &scratch.up[..k * ffn],
+                &mut scratch.acts_ffn[..k],
+                k,
+                pool,
+                st,
+            ),
+            MoeAct::Gelu => gelu_rows(
+                ffn,
+                &mut scratch.up[..k * ffn],
+                &mut scratch.acts_ffn[..k],
+                k,
+                pool,
+                st,
+            ),
+            MoeAct::SwiGLUOai { alpha, limit } => swiglu_oai_rows(
+                ffn,
+                &mut scratch.gate[..k * ffn],
+                &scratch.up[..k * ffn],
+                &mut scratch.acts_ffn[..k],
+                k,
+                alpha,
+                limit,
+                pool,
+                st,
+            ),
+        }
+
+        // All `k` down projections write into disjoint slots and read disjoint one-row
+        // activations, so they share one fork–join (T02b). `matmul_decode_multi` hands
+        // each job the same `(acts, nb = 1)` its old `matmul_group` call had, so every
+        // output is the same bit, at one thread or many.
+        {
+            let MoeScratch {
+                slots,
+                acts_ffn,
+                ids,
+                kq,
+                ..
+            } = &mut *scratch;
+            let mut rest = &mut slots[..k * d_model];
+            let (slot0, tail) = rest.split_at_mut(d_model);
+            rest = tail;
+            let first = MatJob {
+                w: &mw.down[ids[0] as usize],
+                out: OutPtr::new(slot0),
+                rows: None,
+            };
+            let mut jobs = [first; MAX_FUSED_EXPERTS];
+            let mut acts: [&QuantAct; MAX_FUSED_EXPERTS] = [&acts_ffn[0]; MAX_FUSED_EXPERTS];
+            for s in 0..k {
+                acts[s] = &acts_ffn[s];
+                if s == 0 {
+                    continue;
+                }
+                let (chunk, tail) = rest.split_at_mut(d_model);
+                rest = tail;
+                jobs[s] = MatJob {
+                    w: &mw.down[ids[s] as usize],
+                    out: OutPtr::new(chunk),
+                    rows: None,
+                };
+            }
+            matmul_decode_multi(w, &jobs[..k], &acts[..k], pool, st, kq);
+        }
+        if let Some(bias) = mw.expert_bias {
+            for s in 0..k {
+                let e = scratch.ids[s] as usize;
+                let d = &bias[e].down;
+                let row = &mut scratch.slots[s * d_model..(s + 1) * d_model];
+                for i in 0..d_model {
+                    row[i] += d[i];
+                }
+            }
+        }
+
+        // Step 5 for the one row: add the experts' outputs in slot order.
+        for (d, o) in out[..d_model].iter_mut().enumerate() {
+            let mut acc = scratch.weights[0] * scratch.slots[d];
+            for s in 1..k {
+                acc += scratch.weights[s] * scratch.slots[s * d_model + d];
+            }
+            *o = acc;
+        }
+        return;
+    }
+
     // 3. the rows that chose each expert, in row order: a counting sort over the selections.
     let off = &mut scratch.group_off;
     off[..=n_expert].fill(0);
@@ -640,22 +872,23 @@ pub fn moe_ffn(
         if g == 0 {
             continue;
         }
-        // Gather the group's rows. The copy is exact, so a row's activation is the same
-        // whatever group it lands in.
-        for j in 0..g {
-            let b = scratch.group[a + j] as usize;
-            scratch.gathered[j * d_model..(j + 1) * d_model]
-                .copy_from_slice(&x[b * d_model..(b + 1) * d_model]);
-        }
         // The gate and up projections share one activation. A fast-prompt group
         // whose matrices have a resident 8-bit form folds the fill into this
-        // quantise pass (X05 c), as the dense layers do.
+        // quantise pass (X05 c), as the dense layers do. Every other group reuses
+        // the input rows' quantisations from step 1 (T01): when the group is the
+        // whole batch in slot order they are already in place, otherwise the
+        // quantised bytes are copied exactly and nothing is allocated.
         let gu_plan = if mw.gate.is_empty() {
             q8_prefill_plan_tensors(&[&mw.up[e]], &scratch.acts[..g], g)
         } else {
             q8_prefill_plan_tensors(&[&mw.gate[e], &mw.up[e]], &scratch.acts[..g], g)
         };
         if let Some(padded) = gu_plan {
+            for j in 0..g {
+                let b = scratch.group[a + j] as usize;
+                scratch.gathered[j * d_model..(j + 1) * d_model]
+                    .copy_from_slice(&x[b * d_model..(b + 1) * d_model]);
+            }
             quant_rows_q8_prefill(
                 &mut scratch.gathered[..g * d_model],
                 &mut scratch.acts,
@@ -666,11 +899,21 @@ pub fn moe_ffn(
                 pool,
                 st,
             );
+        } else if g == nb && (0..g).all(|j| scratch.group[a + j] as usize == j) {
+            // Already in place: the whole batch, in slot order.
         } else {
             for j in 0..g {
-                scratch.acts[j].fill(&scratch.gathered[j * d_model..(j + 1) * d_model]);
+                let b = scratch.group[a + j] as usize;
+                scratch.acts[j].copy_from(&scratch.in_acts[b]);
             }
         }
+        let acts = if gu_plan.is_some()
+            || !(g == nb && (0..g).all(|j| scratch.group[a + j] as usize == j))
+        {
+            &scratch.acts[..g]
+        } else {
+            &scratch.in_acts[..g]
+        };
         // A GELU expert has no gate: one matrix per expert, and the activation
         // applies to its output.
         if mw.gate.is_empty() {
@@ -680,9 +923,9 @@ pub fn moe_ffn(
                 rows: None,
             }];
             if gu_plan.is_some() {
-                matmul_group_kq_ready(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+                matmul_group_kq_ready(w, &jobs, acts, g, pool, st, &mut scratch.kq);
             } else {
-                matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+                matmul_group(w, &jobs, acts, g, pool, st, &mut scratch.kq);
             }
         } else {
             let jobs = [
@@ -698,9 +941,9 @@ pub fn moe_ffn(
                 },
             ];
             if gu_plan.is_some() {
-                matmul_group_kq_ready(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+                matmul_group_kq_ready(w, &jobs, acts, g, pool, st, &mut scratch.kq);
             } else {
-                matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+                matmul_group(w, &jobs, acts, g, pool, st, &mut scratch.kq);
             }
         }
         // The experts' biases on the gate and the up projections
@@ -1409,20 +1652,22 @@ mod tests {
 
     /// The block's answer for a batch of rows.
     fn run(tiny: &Tiny, x: &[f32], nb: usize, k: usize, threads: usize) -> Vec<f32> {
+        run_weights(tiny, tiny.weights(k), x, nb, threads)
+    }
+
+    /// The block's answer with explicit weights (activation, biases) for the fusion tests.
+    fn run_weights(
+        tiny: &Tiny,
+        mw: MoeWeights<'_>,
+        x: &[f32],
+        nb: usize,
+        threads: usize,
+    ) -> Vec<f32> {
         let pool = Pool::new(threads);
-        let mut scratch = MoeScratch::new(nb, tiny.n_expert, k, tiny.d_model, tiny.n_ff);
+        let mut scratch = MoeScratch::new(nb, tiny.n_expert, mw.n_used, tiny.d_model, tiny.n_ff);
         let mut out = vec![0.0f32; nb * tiny.d_model];
         let mut st = StepStats::default();
-        moe_ffn(
-            &tiny.w,
-            &tiny.weights(k),
-            x,
-            &mut out,
-            nb,
-            &mut scratch,
-            &pool,
-            &mut st,
-        );
+        moe_ffn(&tiny.w, &mw, x, &mut out, nb, &mut scratch, &pool, &mut st);
         out
     }
 
@@ -1518,5 +1763,135 @@ mod tests {
         let one = run(&tiny, &x, nb, k, 1);
         let four = run(&tiny, &x, nb, k, 4);
         assert_eq!(one, four, "the thread count changed the answer");
+    }
+
+    /// The two activation-reuse paths must agree bit for bit: `nb == 8` groups rows that share
+    /// experts (the group buffer gets a copy of each row's quantised input), while `nb == 1`
+    /// takes the zero-copy in-place path. Both must match the rows run one at a time.
+    #[test]
+    #[cfg(feature = "fmt-legacy")]
+    fn shared_and_disjoint_expert_groups_stay_bit_identical() {
+        let mut rng = Rng::new(0x2468_ace0);
+        let (d_model, n_ff, n_expert, k) = (64usize, 32usize, 4usize, 2usize);
+        let tiny = Tiny::build(&mut rng, d_model, n_ff, n_expert);
+        let nb = 8;
+        let x = rows(&mut rng, nb, d_model, n_expert);
+        let batched = run(&tiny, &x, nb, k, 4);
+
+        // Make sure the batch really mixes shared and disjoint experts, or the grouped-copy
+        // path would not be exercised.
+        let pool = Pool::new(1);
+        let mut scratch = MoeScratch::new(nb, n_expert, k, d_model, n_ff);
+        let mut out = vec![0.0f32; nb * d_model];
+        let mut st = StepStats::default();
+        moe_ffn(
+            &tiny.w,
+            &tiny.weights(k),
+            &x,
+            &mut out,
+            nb,
+            &mut scratch,
+            &pool,
+            &mut st,
+        );
+        assert_eq!(out, batched, "the thread count changed the batch answer");
+        let mut routings = std::collections::HashSet::new();
+        for b in 0..nb {
+            routings.insert(scratch.ids[b * k..(b + 1) * k].to_vec());
+        }
+        assert!(routings.len() > 1, "every row routed the same way");
+        assert!(
+            (0..n_expert).any(|e| {
+                let g = scratch.group_off[e + 1] as usize - scratch.group_off[e] as usize;
+                g > 1
+            }),
+            "no two rows shared an expert: the grouped-copy path was not used"
+        );
+
+        // `nb == 8` (grouped copy) and `nb == 1` (zero-copy in place) both match single rows.
+        for b in 0..nb {
+            let alone = run(&tiny, &x[b * d_model..(b + 1) * d_model], 1, k, 4);
+            assert_eq!(
+                alone,
+                batched[b * d_model..(b + 1) * d_model].to_vec(),
+                "row {b} changed with the batch"
+            );
+        }
+    }
+
+    /// The fused decode path (one matmul group for all `k` experts) must be bit for bit the
+    /// general grouped path. Both gated and gate-less (GELU) banks, with and without expert
+    /// biases, at one and four threads are compared against the same row run inside a batch.
+    #[test]
+    #[cfg(feature = "fmt-legacy")]
+    fn moe_decode_fused_is_bit_identical_to_general_path() {
+        let mut rng = Rng::new(0x1357_9bdf);
+        let (d_model, n_expert, k) = (64usize, 8usize, 4usize);
+        let nb = 4;
+        // `n_ff == 1024` crosses `swiglu_rows`'s large-width decode path, where the single-row
+        // call quantises in parallel with `fill_range` while the fused call uses `fill` per row.
+        for n_ff in [32usize, 1024] {
+            let tiny = Tiny::build(&mut rng, d_model, n_ff, n_expert);
+            // `rows` only patterns four experts; generate this wider routing by hand. Row 0 scores
+            // experts 3, 7 highest and 2, 6 next, so it selects four distinct experts.
+            let mut x = vec![0.0f32; nb * d_model];
+            for b in 0..nb {
+                for j in 0..d_model {
+                    x[b * d_model + j] = if j < n_expert {
+                        [-1.0f32, -0.5, 0.5, 1.0][(j + b) % 4]
+                    } else {
+                        rng.range(-0.5, 0.5)
+                    };
+                }
+            }
+            let biases: Vec<ExpertBias> = (0..n_expert)
+                .map(|e| ExpertBias {
+                    gate: (0..n_ff)
+                        .map(|i| ((e * 17 + i * 3) % 13) as f32 * 0.01 - 0.06)
+                        .collect(),
+                    up: (0..n_ff)
+                        .map(|i| ((e * 7 + i * 5) % 11) as f32 * 0.02 - 0.1)
+                        .collect(),
+                    down: (0..d_model)
+                        .map(|i| ((e * 11 + i * 2) % 17) as f32 * 0.005 - 0.04)
+                        .collect(),
+                })
+                .collect();
+            let acts = [
+                MoeAct::SwiGLU,
+                MoeAct::SwiGLUOai {
+                    alpha: 1.702,
+                    limit: 7.0,
+                },
+            ];
+            let compare = |act: MoeAct, gate_empty: bool| {
+                for bias in [None, Some(biases.as_slice())] {
+                    for threads in [1usize, 4] {
+                        let mw = || MoeWeights {
+                            gate: if gate_empty { &[] } else { &tiny.gate },
+                            act,
+                            expert_bias: bias,
+                            ..tiny.weights(k)
+                        };
+                        let general = run_weights(&tiny, mw(), &x, nb, threads);
+                        let fused = run_weights(&tiny, mw(), &x[..d_model], 1, threads);
+                        let bits =
+                            |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+                        assert_eq!(
+                            bits(&fused),
+                            bits(&general[..d_model]),
+                            "n_ff={n_ff}, act={act:?}, gate_empty={gate_empty}, bias={}, threads={threads}",
+                            bias.is_some()
+                        );
+                    }
+                }
+            };
+            for act in acts {
+                compare(act, false);
+            }
+            // A gate-less bank (nomic-bert-moe's GELU experts) fuses `k` up projections instead of
+            // `2 * k` gate+up ones, then applies GELU once over the `k` intermediates.
+            compare(MoeAct::Gelu, true);
+        }
     }
 }

@@ -1088,14 +1088,66 @@ impl Architecture for Dense {
             );
         }
 
+        // With no tapped layer, a layer's post-FFN residual has no observer before the next
+        // layer's attention norm, so the add is deferred into that norm. `copy_tap` must still
+        // see the finished residual stream, so a tapped pass keeps both adds standalone.
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             // ---- attention ----
-            layer::attention_rows(w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats);
+            if pending_resid {
+                // T03's deferred residual and X05's Q/K/V q8 fill share one join;
+                // `attention_rows_no_norm_no_resid` reuses the prefilled kq.
+                let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                    &[&l.attn.wq, &l.attn.wk, &l.attn.wv],
+                    &st.acts[..nb],
+                    nb,
+                );
+                if let Some(padded) = qkv_plan {
+                    peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
+                        w,
+                        &l.attn.attn_norm,
+                        cfg.d_model,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        &mut st.kq,
+                        cfg.d_model,
+                        padded,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                } else {
+                    peregrine_core::blocks::norm::resid_norm_rows(
+                        w,
+                        &l.attn.attn_norm,
+                        cfg.d_model,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                }
+                layer::attention_rows_no_norm_no_resid(
+                    w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
+                );
+            } else {
+                layer::attention_rows_no_resid(
+                    w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
+                );
+            }
+            pending_resid = false;
 
-            // ---- feed-forward ----
-            // Gate/up reads only the 8-bit form on a fast-prompt pass: fold its
-            // interleaving into this norm's join (X05). Other passes keep the
-            // ordinary norm + fill_form sequence.
+            // ---- feed-forward: the post-attention residual and the norm share one pass ----
+            // Gate/up reads only the 8-bit form on a fast-prompt pass: T03's
+            // residual add, the norm and X05's q8 interleave share one join.
+            // Other passes keep T03's fused residual + norm without a q8 fill.
             let gate_plan = peregrine_core::blocks::linear::q8_prefill_plan(
                 &[&l.gate, &l.up],
                 &st.acts[..nb],
@@ -1103,12 +1155,13 @@ impl Architecture for Dense {
             );
             let mut gate_ready = false;
             if let Some(padded) = gate_plan {
-                peregrine_core::blocks::norm::norm_rows_q8_prefill(
+                peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
                     w,
                     &l.ffn_norm,
                     cfg.d_model,
                     cfg.eps,
-                    &st.x,
+                    &mut st.x,
+                    &st.xb2,
                     &mut st.xb,
                     &mut st.acts,
                     &mut st.kq,
@@ -1120,12 +1173,13 @@ impl Architecture for Dense {
                 );
                 gate_ready = true;
             } else {
-                peregrine_core::blocks::norm::norm_rows(
+                peregrine_core::blocks::norm::resid_norm_rows(
                     w,
                     &l.ffn_norm,
                     cfg.d_model,
                     cfg.eps,
-                    &st.x,
+                    &mut st.x,
+                    &st.xb2,
                     &mut st.xb,
                     &mut st.acts,
                     nb,
@@ -1257,7 +1311,11 @@ impl Architecture for Dense {
                     }
                 });
             }
-            {
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.xb2` while it normalises; nothing
+                // between here and there reads `st.x`.
+                pending_resid = true;
+            } else {
                 let xb2: &[f32] = &st.xb2;
                 let parallel = nb >= peregrine_core::blocks::ROW_PARALLEL && pool.width() > 1;
                 peregrine_core::prof::time(peregrine_core::prof::Slot::Resid, || {

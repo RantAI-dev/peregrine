@@ -478,6 +478,34 @@ impl Model {
         q8: bool,
         cache: Option<&crate::packcache::PackCache>,
     ) -> Result<Model, String> {
+        Self::load_with_experts_cache(g, families, kq, fp, q8, None, cache)
+    }
+
+    /// [`Model::load_with_kq_fp`] with the expert banks' packs chosen explicitly
+    /// (T05). `Some(true)` packs every family's three-dimensional banks per expert,
+    /// one matrix per expert; `None` keeps each family's own `packs_experts()`
+    /// choice. Tests use this to compare the same file with and without expert
+    /// tiles without changing any family's recorded output.
+    pub fn load_with_kq_fp_experts(
+        g: Gguf,
+        families: &[&dyn crate::arch::Family],
+        kq: bool,
+        fp: bool,
+        experts: bool,
+    ) -> Result<Model, String> {
+        Self::load_with_experts_cache(g, families, kq, fp, false, Some(experts), None)
+    }
+
+    /// [`Model::load_with_packs_cache`] with an explicit expert-pack override.
+    pub fn load_with_experts_cache(
+        g: Gguf,
+        families: &[&dyn crate::arch::Family],
+        kq: bool,
+        fp: bool,
+        q8: bool,
+        experts: Option<bool>,
+        cache: Option<&crate::packcache::PackCache>,
+    ) -> Result<Model, String> {
         let arch_name = g.str("general.architecture")?.to_string();
         let family = families
             .iter()
@@ -556,12 +584,16 @@ impl Model {
         // rewritten into eight-row tiles before the family reads the file, so every matrix the
         // family holds knows where its repacked bytes are. A converted Q8_0 matrix is not
         // among them (its f32 panels replace the tiles).
+        // Whether the file's 3D banks take the packed layouts (T05): a family's own
+        // choice by default, forced by tests that compare one file both ways. The
+        // same choice drives both stores, so an expert's tiles and panels always
+        // come from the same set of views.
+        let packs_experts = experts.unwrap_or_else(|| family.packs_experts());
         let kq_layout = if kq {
-            crate::kq::layout_with(&g, q8_as_f32)
+            crate::kq::layout_with(&g, q8_as_f32, packs_experts)
         } else {
             Vec::new()
         };
-        let packs_experts = fp && family.packs_experts();
         let fp_layout = if fp {
             crate::fpack::layout_with(&g, q8_panels, packs_experts)
         } else {
@@ -579,11 +611,7 @@ impl Model {
                 // The packed bytes are the ones the key described, so the tensor
                 // directory only has to learn where each matrix sits.
                 hit = true;
-                for e in &kq_layout {
-                    if let Some(t) = g.tensors.get_mut(&e.name) {
-                        t.kq_off = Some(e.offset);
-                    }
-                }
+                crate::kq::apply(&mut g.tensors, &kq_layout);
                 crate::fpack::apply(&mut g.tensors, &fp_layout);
                 kq_store = h.kq.map(KqStore::from_map);
                 fp_store = h.fp.map(FpStore::from_map);
@@ -591,7 +619,7 @@ impl Model {
         }
         let kq = match kq_store {
             Some(s) => s,
-            None if kq => crate::kq::repack_with(&mut g, q8_as_f32),
+            None if kq => crate::kq::repack_with(&mut g, q8_as_f32, packs_experts),
             None => KqStore::default(),
         };
         // The float pack (S4.9f): every F32, F16 and BF16 matrix into 16-row panels,

@@ -1047,18 +1047,18 @@ impl Architecture for ModernBert {
                 dm,
                 &mut st.kq,
             );
-            for i in 0..nb * dm {
-                st.xb2[i] += st.x[i];
-            }
-
             // ---- ffn_norm, the gated pair, ffn_down, the second residual ----
-            norm_rows_nobias(
+            // The post-attention add and the weight-only norm share one pass; the
+            // add stays element by element in `xb2`'s order, so ModernBERT's
+            // vectors keep every bit.
+            peregrine_core::blocks::norm::resid_norm_rows_nobias(
                 pool,
                 stats,
-                &st.xb2,
-                &l.ffn_norm_w,
-                cfg.eps,
                 dm,
+                cfg.eps,
+                &mut st.xb2,
+                &st.x,
+                &l.ffn_norm_w,
                 nb,
                 &mut st.xb,
             );

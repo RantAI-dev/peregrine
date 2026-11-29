@@ -12,7 +12,7 @@
 
 mod support;
 
-use peregrine_core::draft::{Drafter, Needs, Proposal, SuffixDrafter};
+use peregrine_core::draft::{DraftContext, Drafter, Needs, Proposal, SuffixDrafter};
 use peregrine_core::gguf::{Format, Gguf};
 use peregrine_core::kv::KvPrec;
 use peregrine_core::model::{Model, StepStats};
@@ -21,6 +21,7 @@ use peregrine_core::sample::argmax;
 use peregrine_core::serve::{Engine, SlotCfg};
 use peregrine_core::suffix::{Draft, SuffixIndex};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use support::models::{write_dense, write_hybrid, Dense};
 
@@ -191,6 +192,7 @@ impl Drafter for Recorder {
         Needs {
             taps: !self.layers.is_empty(),
             hidden: self.hidden,
+            ..Needs::default()
         }
     }
 
@@ -549,5 +551,98 @@ fn the_mtp_drafter_proposes_what_the_mtp_block_proposes() {
         out.toks,
         vec![draft],
         "the proposal differs from the block's"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// DFly2 KV Share and Index Share plumbing
+// ---------------------------------------------------------------------------
+
+/// A mock drafter that needs the target's KV cache and records whether the
+/// engine handed it one. It proposes nothing, so the verification step is the
+/// ordinary one-row step and the test stays about plumbing, not acceptance.
+struct KvSharingDrafter {
+    saw_kv: Arc<AtomicBool>,
+}
+
+impl Drafter for KvSharingDrafter {
+    fn needs(&self) -> Needs {
+        Needs {
+            target_kv: true,
+            ..Needs::default()
+        }
+    }
+
+    fn propose(
+        &mut self,
+        _anchor: u32,
+        _anchor_pos: usize,
+        _k_max: usize,
+        _pool: &Pool,
+        _pick: &mut dyn FnMut(usize, &[f32]) -> u32,
+        out: &mut Proposal,
+    ) {
+        out.clear();
+        panic!("a KV-sharing drafter must be called through propose_with_ctx");
+    }
+
+    fn propose_with_ctx(
+        &mut self,
+        _anchor: u32,
+        _anchor_pos: usize,
+        _k_max: usize,
+        _pool: &Pool,
+        _pick: &mut dyn FnMut(usize, &[f32]) -> u32,
+        out: &mut Proposal,
+        ctx: DraftContext<'_>,
+    ) {
+        out.clear();
+        self.saw_kv
+            .store(ctx.kv.is_some_and(|kv| kv.filled() > 0), Ordering::SeqCst);
+    }
+
+    fn commit(&mut self, _pos: usize, _token: u32, _taps: &[f32], _hidden: &[f32], _pool: &Pool) {}
+
+    fn rollback(&mut self, _pos: usize) {}
+
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn a_kv_sharing_drafter_gets_the_target_cache_and_reuses_a_prefix() {
+    let dir = tmpdir("kv-share");
+    let path = write_dense(&dir, "qwen3", Format::F16, 9100, Dense::default());
+    let m = load(&path);
+    let prompt: Vec<u32> = (0..24u32).map(|i| 100 + i % 20).collect();
+    let cfg = || SlotCfg {
+        max_tokens: 2,
+        ..SlotCfg::default()
+    };
+    let mut e = Engine::new(m.clone(), 2, 128, 1, KvPrec::F16, 1 << 20);
+    e.admit(prompt.clone(), cfg()).unwrap();
+    while e.active() > 0 {
+        e.step();
+    }
+    let hits = e.prefix_stats().2;
+    assert!(hits == 0, "the first request already restored a prefix");
+
+    let saw = Arc::new(AtomicBool::new(false));
+    e.set_next_drafter(
+        Box::new(KvSharingDrafter {
+            saw_kv: saw.clone(),
+        }),
+        0,
+    );
+    e.admit(prompt, cfg()).unwrap();
+    assert!(
+        e.prefix_stats().2 > hits,
+        "a KV-sharing drafter should not disable prefix restore"
+    );
+    for _ in 0..2 {
+        e.step();
+    }
+    assert!(
+        saw.load(Ordering::SeqCst),
+        "propose_with_ctx did not receive the target's KV cache"
     );
 }

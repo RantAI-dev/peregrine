@@ -60,7 +60,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The packed-layout generation. Bump this whenever `kq.rs` or `fpack.rs`
 /// changes the bytes they write, so old cache files are never trusted.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// The on-disk magic: eight bytes, then the version.
 const MAGIC: &[u8; 8] = b"PRGPACK\0";
@@ -211,9 +211,16 @@ impl PackCache {
         text.push_str(&format!("panel={}\n", crate::fpack::PANEL));
         text.push_str("endian=le\n");
         for e in kq {
+            // A bank's experts share a file name; the expert index is what tells
+            // their tiles apart. It is part of the key so expert 0's pack can never
+            // be served as expert 1's (T05).
             text.push_str(&format!(
-                "kq_entry={}|{}|{}|{}|{}|{}\n",
+                "kq_entry={}|{}|{}|{}|{}|{}|{}\n",
                 e.name,
+                match e.expert {
+                    Some(x) => x.to_string(),
+                    None => "-".into(),
+                },
                 e.kind.label(),
                 e.rows,
                 e.cols,

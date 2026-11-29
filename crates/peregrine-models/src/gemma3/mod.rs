@@ -628,6 +628,12 @@ impl Architecture for Gemma3 {
         let dm = cfg.d_model;
         let ff = cfg.n_ff;
 
+        // A post-norm's f32 output goes into `hb2` (n_ff wide, always at least `d_model` on
+        // Gemma 3, and free between the projections and gate/up), so the following residual
+        // add can share a pass with the next norm without aliasing that norm's `xb` output.
+        // With no tapped layer, the post-FFN add is deferred into the next layer's attention
+        // norm; `copy_tap` must see the finished stream, so a tapped pass keeps both standalone.
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             let is_swa = self.is_swa[li];
             let rope_table = if is_swa { rope_swa } else { &st.rope };
@@ -639,16 +645,51 @@ impl Architecture for Gemma3 {
             };
 
             // ---- attention pre-norm ----
-            // On a fast-prompt pass whose Q/K/V group only uses the 8-bit form,
-            // interleave each four-row group into `kq` inside this norm's join
-            // (X05 B). Every other pass keeps the ordinary norm + fill sequence.
+            // T03 defers the previous layer's post-FFN residual into this norm;
+            // X05 B folds the Q/K/V q8 fill into the same join on a fast-prompt
+            // pass. The two share one barrier through `resid_norm_rows_q8_prefill`.
             let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
                 &[&l.wq, &l.wk, &l.wv],
                 &st.acts[..nb],
                 nb,
             );
             let mut qkv_ready = false;
-            if let Some(padded) = qkv_plan {
+            if pending_resid {
+                if let Some(padded) = qkv_plan {
+                    peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
+                        w,
+                        &l.attn_norm,
+                        dm,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.hb2[..nb * dm],
+                        &mut st.xb,
+                        &mut st.acts,
+                        &mut st.kq,
+                        dm,
+                        padded,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                    qkv_ready = true;
+                } else {
+                    peregrine_core::blocks::norm::resid_norm_rows(
+                        w,
+                        &l.attn_norm,
+                        dm,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.hb2[..nb * dm],
+                        &mut st.xb,
+                        &mut st.acts,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                }
+                pending_resid = false;
+            } else if let Some(padded) = qkv_plan {
                 peregrine_core::blocks::norm::norm_rows_q8_prefill(
                     w,
                     &l.attn_norm,
@@ -860,25 +901,23 @@ impl Architecture for Gemma3 {
 
             // ---- Attention post-norm and residual add ----
             // Nothing multiplies this norm's output: it is added to the residual, so its
-            // quantisation is skipped (S4.9a).
+            // quantisation is skipped (S4.9a). Writing it to `hb2` keeps the addend separate
+            // from `xb`, which the fused FFN pre-norm below overwrites.
             peregrine_core::blocks::norm::norm_rows_f32(
                 w,
                 &l.attn_post_norm,
                 dm,
                 cfg.eps,
                 &st.xb2,
-                &mut st.xb,
+                &mut st.hb2[..nb * dm],
                 nb,
                 pool,
                 stats,
             );
-            for i in 0..nb * dm {
-                st.x[i] += st.xb[i];
-            }
 
-            // ---- feed-forward pre-norm ----
-            // Fold the gate/up group's q8 fill into this norm's join on a
-            // fast-prompt pass (X05 B).
+            // ---- feed-forward: the post-attention residual and the norm share one pass ----
+            // T03's residual add and X05 B's gate/up q8 fill share one join when
+            // the fast-prompt plan matches; otherwise T03's fused norm runs alone.
             let gate_plan = peregrine_core::blocks::linear::q8_prefill_plan(
                 &[&l.gate, &l.up],
                 &st.acts[..nb],
@@ -886,12 +925,13 @@ impl Architecture for Gemma3 {
             );
             let mut gate_ready = false;
             if let Some(padded) = gate_plan {
-                peregrine_core::blocks::norm::norm_rows_q8_prefill(
+                peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
                     w,
                     &l.ffn_norm,
                     dm,
                     cfg.eps,
-                    &st.x,
+                    &mut st.x,
+                    &st.hb2[..nb * dm],
                     &mut st.xb,
                     &mut st.acts,
                     &mut st.kq,
@@ -903,12 +943,13 @@ impl Architecture for Gemma3 {
                 );
                 gate_ready = true;
             } else {
-                peregrine_core::blocks::norm::norm_rows(
+                peregrine_core::blocks::norm::resid_norm_rows(
                     w,
                     &l.ffn_norm,
                     dm,
                     cfg.eps,
-                    &st.x,
+                    &mut st.x,
+                    &st.hb2[..nb * dm],
                     &mut st.xb,
                     &mut st.acts,
                     nb,
@@ -1046,13 +1087,19 @@ impl Architecture for Gemma3 {
                 dm,
                 cfg.eps,
                 &st.xb2,
-                &mut st.xb,
+                &mut st.hb2[..nb * dm],
                 nb,
                 pool,
                 stats,
             );
-            for i in 0..nb * dm {
-                st.x[i] += st.xb[i];
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.hb2` while it normalises; nothing
+                // between here and there reads `st.x`.
+                pending_resid = true;
+            } else {
+                for i in 0..nb * dm {
+                    st.x[i] += st.hb2[i];
+                }
             }
 
             if let Some(t) = st.tap_layers.iter().position(|&x| x == li) {
@@ -1194,6 +1241,7 @@ impl Architecture for Gemma3 {
         let rope_swa_guard = self.rope_swa.read().unwrap();
         let rope_swa: &[f32] = &rope_swa_guard;
 
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             let is_swa = self.is_swa[li];
             let rope_table = if is_swa { rope_swa } else { &st.rope };
@@ -1204,18 +1252,35 @@ impl Architecture for Gemma3 {
             };
 
             // ---- attention pre-norm ----
-            peregrine_core::blocks::norm::norm_rows(
-                w,
-                &l.attn_norm,
-                dm,
-                cfg.eps,
-                &st.x,
-                &mut st.xb,
-                &mut st.acts,
-                nb,
-                pool,
-                stats,
-            );
+            if pending_resid {
+                peregrine_core::blocks::norm::resid_norm_rows(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &mut st.x,
+                    &st.hb2[..nb * dm],
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+                pending_resid = false;
+            } else {
+                peregrine_core::blocks::norm::norm_rows(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
 
             // ---- QKV projections: one quantisation and one fork-join for the three
             // matrices, which read the same normed rows (S4.9a) ----
@@ -1307,29 +1372,28 @@ impl Architecture for Gemma3 {
                 dm,
                 &mut st.kq,
             );
-            // The post-attention norm feeds only the residual add: no quantisation.
+            // The post-attention norm feeds only the residual add: no quantisation. It goes
+            // into `hb2` so the add can share a pass with the FFN pre-norm below.
             peregrine_core::blocks::norm::norm_rows_f32(
                 w,
                 &l.attn_post_norm,
                 dm,
                 cfg.eps,
                 &st.xb2,
-                &mut st.xb,
+                &mut st.hb2[..nb * dm],
                 nb,
                 pool,
                 stats,
             );
-            for i in 0..nb * dm {
-                st.x[i] += st.xb[i];
-            }
 
-            // ---- feed-forward ----
-            peregrine_core::blocks::norm::norm_rows(
+            // ---- feed-forward: the post-attention residual and the norm share one pass ----
+            peregrine_core::blocks::norm::resid_norm_rows(
                 w,
                 &l.ffn_norm,
                 dm,
                 cfg.eps,
-                &st.x,
+                &mut st.x,
+                &st.hb2[..nb * dm],
                 &mut st.xb,
                 &mut st.acts,
                 nb,
@@ -1402,13 +1466,18 @@ impl Architecture for Gemma3 {
                 dm,
                 cfg.eps,
                 &st.xb2,
-                &mut st.xb,
+                &mut st.hb2[..nb * dm],
                 nb,
                 pool,
                 stats,
             );
-            for i in 0..nb * dm {
-                st.x[i] += st.xb[i];
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.hb2` while it normalises.
+                pending_resid = true;
+            } else {
+                for i in 0..nb * dm {
+                    st.x[i] += st.hb2[i];
+                }
             }
         }
 
