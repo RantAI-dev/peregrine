@@ -24,7 +24,7 @@
 use std::time::Instant;
 
 use peregrine_core::arch::{ActLayout, Architecture, Causality, Family, Loaded};
-use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, Sched};
+use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, row_sched};
 use peregrine_core::blocks::ROW_PARALLEL;
 use peregrine_core::gguf::{Gguf, TensorInfo};
 use peregrine_core::model::{Config, Linear, State, StepStats, TileStore, Weights};
@@ -430,7 +430,7 @@ fn norm_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, xc, oc, ac| {
             let n = oc.len() / dim;
             vmath::layer_norm_rows(xc, w, b, eps, dim, n, oc);
@@ -461,7 +461,7 @@ fn fill_acts(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let r = rows.start + i;
@@ -494,7 +494,7 @@ fn gelu_gate_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, gc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let r = rows.start + i;
@@ -532,7 +532,7 @@ fn gelu_fused_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, uc, hc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let row = &mut uc[i * 2 * n_ff..(i + 1) * 2 * n_ff];
@@ -568,7 +568,7 @@ fn add_bias_par(
         out,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, oc| {
             for row in oc.chunks_mut(dim) {
                 for (o, &b) in row.iter_mut().zip(bias) {
@@ -615,7 +615,7 @@ fn add_bias3_par(
         v,
         kvd,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, qc, kc, vc| {
             if has_q {
                 for row in qc.chunks_mut(qd) {
@@ -666,7 +666,7 @@ fn add_bias_residual_par(
         residual,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, oc, rc| {
             if has_bias {
                 for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
@@ -705,7 +705,7 @@ fn add_residual_par(
         residual,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, oc, rc| {
             for (o, &r) in oc.iter_mut().zip(rc.iter()) {
                 *o += r;

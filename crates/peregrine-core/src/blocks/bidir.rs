@@ -28,7 +28,7 @@
 //! the text's neighbours (the kernel tests pin all four).
 
 use crate::blocks::attn::BidirScratch;
-use crate::blocks::par::{for_row_chunks, Disjoint, Sched};
+use crate::blocks::par::{for_row_chunks, row_sched, Disjoint};
 use crate::blocks::ROW_PARALLEL;
 use crate::model::{Config, StepStats};
 use crate::pool::Pool;
@@ -153,7 +153,7 @@ pub fn attend_texts(
             out,
             qd,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |wk, rows, out_chunk| {
                 // SAFETY: worker `wk` owns slot `wk` for the whole call: its strip's
                 // scores first, then the strip's softmax denominators. Not claimed in

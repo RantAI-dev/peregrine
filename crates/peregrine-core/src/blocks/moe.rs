@@ -19,7 +19,7 @@
 
 use crate::blocks::ffn::{swiglu_oai_rows, swiglu_rows};
 use crate::blocks::linear::{matmul_group, MatJob};
-use crate::blocks::par::{for_row_chunks_2, OutPtr, Sched};
+use crate::blocks::par::{for_row_chunks_2, row_sched, OutPtr};
 use crate::gguf::TensorInfo;
 use crate::model::{StepStats, Weights};
 use crate::pool::Pool;
@@ -292,7 +292,7 @@ fn gelu_rows(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, uc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let row = &mut uc[i * n_ff..(i + 1) * n_ff];

@@ -310,3 +310,41 @@ pub fn swiglu_rows_q8_prefill(
         stats.barriers += 1;
     }
 }
+
+/// [`geglu_rows`] with the down projection's 8-bit form interleaved inside the
+/// same join (X05 B). Gemma 3's gate/up feed GeGLU rather than SwiGLU; the fill
+/// rule is otherwise identical to [`swiglu_rows_q8_prefill`].
+#[allow(clippy::too_many_arguments)]
+pub fn geglu_rows_q8_prefill(
+    n_ff: usize,
+    hb: &mut [f32],
+    up: &[f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let f = n_ff;
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        hb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |b, a, g| {
+            crate::vmath::geglu(g, &up[b * f..(b + 1) * f]);
+            a.fill(g);
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
