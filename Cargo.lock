@@ -594,6 +594,7 @@ dependencies = [
  "peregrine-core",
  "peregrine-kernels",
  "peregrine-models",
+ "peregrine-npu",
  "peregrine-server",
  "serde_json",
  "tokio",
@@ -626,6 +627,14 @@ version = "0.3.0"
 dependencies = [
  "peregrine-core",
  "peregrine-kernels",
+]
+
+[[package]]
+name = "peregrine-npu"
+version = "0.3.0"
+dependencies = [
+ "peregrine-core",
+ "peregrine-models",
 ]
 
 [[package]]

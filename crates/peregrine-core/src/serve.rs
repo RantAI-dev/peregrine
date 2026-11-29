@@ -662,6 +662,10 @@ pub struct Engine {
     /// The setter is for A/B tests that compare it against the original path;
     /// neither path changes the tokens drawn.
     constrain_fast_forward: bool,
+    /// An opt-in whole-chunk prefill backend (ADR 0009). `None` — the default —
+    /// leaves the CPU forward path untouched, so a default engine is bit-identical.
+    /// The trait lives in `crate::offload` so `peregrine-core` needs no NPU dep.
+    prefill_offload: Option<Arc<dyn crate::offload::PrefillOffload>>,
     /// One flag per row of the pass being built: the engine's buffer, reused, so a
     /// marked pass allocates nothing (S5.4b).
     fast_rows: Vec<bool>,
@@ -1027,6 +1031,7 @@ impl Engine {
             pass_rows: budget_rows,
             fast_prompt: crate::options::get().fast_prompt,
             constrain_fast_forward: true,
+            prefill_offload: None,
             fast_rows: Vec::new(),
             work_cache_bytes,
             prefixes: PrefixStore::new(prefix_cache_bytes),
@@ -1092,6 +1097,23 @@ impl Engine {
     /// is set), which is what the A/B tests pin.
     pub fn set_constrained_fast_forward(&mut self, on: bool) {
         self.constrain_fast_forward = on;
+    }
+
+    /// Attach an opt-in prefill offload backend (ADR 0009).
+    ///
+    /// The engine defaults to `None` and the CPU path is unchanged. Once a
+    /// backend is attached, a plain token slot's prompt chunks are given to it
+    /// instead of `Model::forward_marked`; the backend writes K/V straight into
+    /// that slot's cache and the CPU decode loop continues from the same bytes.
+    /// A slot with a drafter, labels or pooling still takes the CPU path, since
+    /// those need hidden rows or per-row logits the trait does not carry.
+    pub fn set_prefill_offload(&mut self, backend: Arc<dyn crate::offload::PrefillOffload>) {
+        self.prefill_offload = Some(backend);
+    }
+
+    /// The attached backend's id, for logs and accuracy reports; `None` by default.
+    pub fn prefill_offload_name(&self) -> Option<&'static str> {
+        self.prefill_offload.as_ref().map(|backend| backend.name())
     }
 
     /// The vocabulary mask tables, built on first use (one-time cost, then shared by every
@@ -2703,7 +2725,31 @@ impl Engine {
             let fast = self.fast_prompt && self.slots[i].wants_tokens();
             self.fast_rows.resize(self.fast_rows.len() + take, fast);
         }
-        let r = {
+        // ADR 0009: a pass that is exactly one plain token slot's prefill chunk
+        // (no decode row, no other slot) is handed to the attached backend as
+        // one chunk. It writes K/V into that slot's cache and CPU decode then
+        // continues from the same bytes. A pass that carries a decode row or
+        // more than one slot needs the model's shared pass and stays on the CPU.
+        let offload = match &self.prefill_offload {
+            Some(backend) if dec.is_empty() && pre.len() == 1 && self.slots.len() == 1 => {
+                let (i, take, _) = pre[0];
+                let s = &self.slots[i];
+                if s.wants_tokens()
+                    && s.drafter.is_none()
+                    && !s.want.is_labels()
+                    && s.want.pooling().is_none()
+                {
+                    Some((backend, i, take))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let r = if let Some((backend, i, take)) = offload {
+            let start = self.slots[i].fed;
+            backend.prefill_chunk(&tokens[..take], start, &mut self.slots[i].kv, None)
+        } else {
             let mut refs: Vec<Option<&mut KvCache>> =
                 self.slots.iter_mut().map(|s| Some(&mut s.kv)).collect();
             let mut caches: Vec<&mut KvCache> = order
@@ -2918,16 +2964,31 @@ impl Engine {
         let fast = self.fast_prompt && self.slots[i].wants_tokens();
         self.fast_rows.clear();
         self.fast_rows.resize(take, fast);
-        self.model.forward_marked(
-            &mut self.state,
-            &mut self.slots[i].kv,
-            &self.pool,
-            &chunk,
-            start,
-            want_logits,
-            &self.fast_rows,
-            &mut self.stats,
-        )?;
+        // ADR 0009: an attached backend serves a *plain* token slot's whole
+        // chunk, writing K/V straight into this slot's cache. A slot that needs
+        // hidden rows (a drafter) or last-row logits (labels) still runs on the
+        // CPU, and so does every slot when no backend is attached.
+        let offload = self.prefill_offload.as_ref().filter(|_| {
+            let s = &self.slots[i];
+            s.wants_tokens()
+                && s.drafter.is_none()
+                && !s.want.is_labels()
+                && s.want.pooling().is_none()
+        });
+        if let Some(backend) = offload {
+            backend.prefill_chunk(&chunk, start, &mut self.slots[i].kv, None)?;
+        } else {
+            self.model.forward_marked(
+                &mut self.state,
+                &mut self.slots[i].kv,
+                &self.pool,
+                &chunk,
+                start,
+                want_logits,
+                &self.fast_rows,
+                &mut self.stats,
+            )?;
+        }
         // The prefilled rows are committed positions too: a drafter is told about them.
         if self.slots[i].drafter.is_some() {
             for (t, &token) in chunk.iter().enumerate() {

@@ -211,3 +211,79 @@ pub fn describe_runtime() -> String {
             .collect::<String>()
     )
 }
+
+/// Build the opt-in macOS Accelerate prefill backend for a loaded model (N05/N06).
+///
+/// `accelerate`/`auto` are the only choices that try the backend. It serves
+/// every dense causal family the engine implements — Llama (and the Mistral /
+/// SmolLM files that ship as `llama`), Qwen2/Qwen2.5, Qwen3 and Gemma 3 — with
+/// their exact bias / per-head-norm / RoPE / activation conventions. A model
+/// the backend cannot serve (another architecture, YaRN, an unsupported weight
+/// format, no framework) returns `None` and the CPU path stays in charge, so
+/// startup never fails: `auto` is silent, while an explicit `accelerate` says
+/// why it fell back. `off`, non-macOS and builds without `npu-accelerate` are
+/// all no-ops: those builds neither compile nor link `peregrine-npu`
+/// (ADR 0002 / ADR 0003). The caller attaches the result with
+/// `Engine::set_prefill_offload` (or `Session::set_prefill_offload`).
+#[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
+pub fn accelerate_prefill_backend(
+    model: &Model,
+) -> Option<std::sync::Arc<dyn peregrine_core::offload::PrefillOffload>> {
+    use peregrine_core::offload::PrefillOffload;
+    use peregrine_core::options::NpuChoice;
+
+    let choice = peregrine_core::options::get().npu;
+    if !matches!(choice, NpuChoice::Accelerate | NpuChoice::Auto) {
+        return None;
+    }
+    match peregrine_npu::AccelerateDensePrefill::from_model(model) {
+        Ok(backend) => {
+            eprintln!(
+                "peregrine: NPU prefill offload: {} (--npu {})",
+                backend.name(),
+                choice.as_str()
+            );
+            Some(std::sync::Arc::new(backend))
+        }
+        Err(e) => {
+            if choice == NpuChoice::Accelerate {
+                eprintln!("peregrine: NPU prefill offload unavailable ({e}); using CPU prefill");
+            }
+            None
+        }
+    }
+}
+
+/// The no-op twin of [`accelerate_prefill_backend`] for default builds.
+#[cfg(not(all(target_os = "macos", feature = "npu-accelerate")))]
+pub fn accelerate_prefill_backend(
+    _model: &Model,
+) -> Option<std::sync::Arc<dyn peregrine_core::offload::PrefillOffload>> {
+    None
+}
+
+#[cfg(test)]
+mod npu_wiring_tests {
+    /// Both feature sets must expose the same wiring symbol. Taking a function
+    /// pointer compiles in a default build (no `peregrine-npu` dep) and in one
+    /// built with `--features npu-accelerate`, which is the N05 compile gate.
+    #[test]
+    fn npu_prefill_wiring_compiles_in_both_feature_sets() {
+        // The symbol's body differs by cfg; its type does not. Both builds
+        // compile this test, which is the point of the gate.
+        let _helper: fn(
+            &super::Model,
+        )
+            -> Option<std::sync::Arc<dyn peregrine_core::offload::PrefillOffload>> =
+            super::accelerate_prefill_backend;
+    }
+
+    /// The default choice stays `Off` whatever the build features (ADR 0003).
+    #[test]
+    fn npu_default_choice_is_off() {
+        assert_eq!(
+            peregrine_core::options::get().npu,
+            peregrine_core::options::NpuChoice::Off
+        );
+    }
+}
