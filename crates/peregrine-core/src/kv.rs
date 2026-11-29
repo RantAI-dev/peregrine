@@ -495,6 +495,21 @@ impl KvCache {
         self.len
     }
 
+    /// Number of layers this cache holds K/V for.
+    pub fn n_layer(&self) -> usize {
+        self.n_layer
+    }
+
+    /// Number of KV heads this cache holds per layer.
+    pub fn n_kv_head(&self) -> usize {
+        self.n_kv_head
+    }
+
+    /// Width of one stored key or value vector.
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
     // a copy of the first `len` positions, to be put back later (the session's prefix store).
     //
     // with recurrent layers the state describes exactly the filled length, so it is carried only when `len`

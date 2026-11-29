@@ -146,6 +146,15 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// Look a tensor up by its GGUF name (e.g. `blk.0.attn_q.weight`).
+    ///
+    /// Read-only: a caller that only wants to dequantise a float matrix into its
+    /// own buffer needs this and [`Self::bytes`], not the whole model.
+    #[inline]
+    pub fn tensor(&self, name: &str) -> Result<&TensorInfo, String> {
+        self.g.tensor(name)
+    }
+
     /// A tensor's bytes in the mapped file.
     #[inline]
     pub fn bytes(&self, t: &TensorInfo) -> &[u8] {
@@ -894,6 +903,12 @@ impl Model {
     /// The file's metadata, for the template detector and the host's telemetry.
     pub fn gguf(&self) -> &Gguf {
         &self.w.g
+    }
+
+    /// The mapped weights and their repacked stores, for an offload backend that
+    /// dequantises float matrices once at construction (ADR 0009). Read-only.
+    pub fn weights(&self) -> &Weights {
+        &self.w
     }
 
     /// The pooling type the file declares (`<arch>.pooling_type`), read as llama.cpp reads it.

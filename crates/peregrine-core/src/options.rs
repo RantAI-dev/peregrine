@@ -22,6 +22,59 @@ pub enum LbSidecar {
     Path(PathBuf),
 }
 
+/// Which offload backend a host opts into (`PEREGRINE_NPU`, ADR 0009).
+///
+/// `Off` is the default and keeps the CPU path bit-identical. The other values
+/// name backends in the fixed priority order of ADR 0009; a backend that is not
+/// compiled in or cannot write the cache leaves the CPU path in charge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NpuChoice {
+    /// No offload: the default, and the only setting that changes nothing.
+    #[default]
+    Off,
+    /// Let the host pick an available backend (CoreML/ANE first, then XDNA).
+    Auto,
+    /// Apple Neural Engine via CoreML / BNNS.
+    CoreMl,
+    /// AMD XDNA 2 via XRT.
+    Xdna,
+    /// macOS Accelerate (AMX/SME2 through `Accelerate.framework`).
+    Accelerate,
+    /// Intel OpenVINO (reserved slot).
+    OpenVino,
+    /// Qualcomm QNN (reserved slot).
+    Qnn,
+}
+
+impl NpuChoice {
+    /// The spelling an environment variable or command line uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NpuChoice::Off => "off",
+            NpuChoice::Auto => "auto",
+            NpuChoice::CoreMl => "coreml",
+            NpuChoice::Xdna => "xdna",
+            NpuChoice::Accelerate => "accelerate",
+            NpuChoice::OpenVino => "openvino",
+            NpuChoice::Qnn => "qnn",
+        }
+    }
+
+    /// Parse the name a command line or environment variable carries.
+    pub fn parse(s: &str) -> Option<NpuChoice> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" => Some(NpuChoice::Off),
+            "auto" | "1" | "true" => Some(NpuChoice::Auto),
+            "coreml" | "ane" => Some(NpuChoice::CoreMl),
+            "xdna" => Some(NpuChoice::Xdna),
+            "accelerate" | "amx" => Some(NpuChoice::Accelerate),
+            "openvino" => Some(NpuChoice::OpenVino),
+            "qnn" => Some(NpuChoice::Qnn),
+            _ => None,
+        }
+    }
+}
+
 /// DSpark drafter research switches (`PEREGRINE_DSPARK_*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DsparkOptions {
@@ -459,6 +512,12 @@ pub struct EngineOptions {
     /// `docs/design/s5.4-fast-prompt.md`.
     pub fast_prompt: bool,
 
+    // Offload (ADR 0009).
+    /// `PEREGRINE_NPU` (`--npu`): opt-in NPU backend for whole prefill chunks and
+    /// encoder passes. `off` by default; every other value is opt-in and keeps
+    /// the CPU path untouched until a backend is attached to the engine.
+    pub npu: NpuChoice,
+
     // Memory.
     /// `PEREGRINE_HUGEPAGES=1`: copy the model into huge-page-backed memory at load (Linux).
     pub hugepages: bool,
@@ -576,6 +635,7 @@ impl Default for EngineOptions {
             tb_span: 32,
             exact: false,
             fast_prompt: false,
+            npu: NpuChoice::Off,
             hugepages: false,
             tile_hugepages: true,
             pack_cache: PackCacheSetting::Default,
@@ -754,6 +814,7 @@ impl EngineOptions {
                 .unwrap_or(d.tb_span),
             exact: only("EXACT", "1"),
             fast_prompt: only("FAST_PROMPT", "1"),
+            npu: s("NPU").and_then(|v| NpuChoice::parse(&v)).unwrap_or(d.npu),
             hugepages: only("HUGEPAGES", "1"),
             tile_hugepages: unless("TILE_HUGEPAGES", "0"),
             pack_cache: match s("PACK_CACHE").as_deref() {
@@ -890,6 +951,7 @@ impl EngineOptions {
             ("tiles", self.tiles.to_string()),
             ("kq_repack", self.kq_repack.to_string()),
             ("fast_prompt", self.fast_prompt.to_string()),
+            ("npu", self.npu.as_str().to_string()),
             ("fpack", self.fpack.to_string()),
             ("dynamic_rows", self.dynamic_rows.to_string()),
             ("prefetch_bytes", self.prefetch_bytes.to_string()),
@@ -972,6 +1034,7 @@ pub const NAMES: &[&str] = &[
     "TB_SPAN",
     "EXACT",
     "FAST_PROMPT",
+    "NPU",
     "HUGEPAGES",
     "TILE_HUGEPAGES",
     "PACK_CACHE",
@@ -1055,6 +1118,29 @@ mod tests {
     fn an_empty_environment_gives_the_defaults() {
         assert_eq!(with(&[]), EngineOptions::default());
         assert!(with(&[]).non_default().is_empty());
+    }
+
+    #[test]
+    fn npu_offload_is_opt_in() {
+        assert_eq!(with(&[]).npu, NpuChoice::Off);
+        for (name, want) in [
+            ("off", NpuChoice::Off),
+            ("auto", NpuChoice::Auto),
+            ("coreml", NpuChoice::CoreMl),
+            ("xdna", NpuChoice::Xdna),
+            ("accelerate", NpuChoice::Accelerate),
+            ("openvino", NpuChoice::OpenVino),
+            ("qnn", NpuChoice::Qnn),
+        ] {
+            let got = with(&[("NPU", name)]);
+            assert_eq!(got.npu, want, "{name}");
+            assert_eq!(NpuChoice::parse(name), Some(want), "{name}");
+            assert!(
+                got.describe().contains(&format!("npu={name}\n")),
+                "{name} is missing from describe()"
+            );
+        }
+        assert_eq!(with(&[("NPU", "bogus")]).npu, NpuChoice::Off);
     }
 
     #[test]

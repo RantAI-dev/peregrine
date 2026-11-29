@@ -174,6 +174,11 @@ pub fn run(args: &RunArgs) -> Result<(), String> {
 
     let mut session = peregrine_models::session::open(&args.model, cfg)
         .map_err(|e| format!("cannot run {}: {e}", args.model.display()))?;
+    // N05: opt-in Accelerate whole-chunk prefill. A no-op in default builds,
+    // on other targets, or unless --npu/PEREGRINE_NPU asks for accelerate/auto.
+    if let Some(backend) = crate::accelerate_prefill_backend(&session.model) {
+        session.set_prefill_offload(backend);
+    }
     if constraint.is_some() && session.template().opens_reasoning(!args.no_thinking) {
         return Err(
             "response_format is not supported while the model is thinking; pass --no-thinking"
