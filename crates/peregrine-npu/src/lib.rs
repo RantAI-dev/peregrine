@@ -20,11 +20,16 @@ pub use mock::{mock_k, mock_scalar, mock_v, Geometry, MockOffload};
 /// default builds neither compile nor link it (ADR 0002 / ADR 0009).
 #[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
 pub mod accelerate;
-/// macOS Accelerate whole-chunk Llama prefill (N04), behind the same gate.
+/// macOS Accelerate whole-pass BERT encoder (N06), behind the same gate.
+#[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
+pub mod accelerate_encoder;
+/// macOS Accelerate whole-chunk dense prefill (N04/N06), behind the same gate.
 #[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
 pub mod accelerate_prefill;
 #[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
-pub use accelerate_prefill::AccelerateLlamaPrefill;
+pub use accelerate_encoder::AccelerateBertEncoder;
+#[cfg(all(target_os = "macos", feature = "npu-accelerate"))]
+pub use accelerate_prefill::{AccelerateDensePrefill, AccelerateLlamaPrefill};
 // The ABI lives in `peregrine-core` (zero dependencies) so the engine can accept
 // a backend without depending on this crate. Re-export it unchanged (ADR 0009).
 pub use peregrine_core::offload::*;

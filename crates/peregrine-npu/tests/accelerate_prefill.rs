@@ -1,8 +1,10 @@
-//! End-to-end Accelerate Llama prefill (N04): exact K/V handoff, post-norm
+//! End-to-end Accelerate dense prefill (N04/N06): exact K/V handoff, post-norm
 //! hidden parity, and 100 % CPU-decoded token parity with no model file.
 //!
-//! Gated on macOS + `npu-accelerate`; the synthetic F16 GGUFs are written at
-//! test time and removed afterwards, so CI leaves no temporary files.
+//! N06 covers every capable dense causal family — Llama (Mistral/SmolLM share
+//! its arch), Qwen2/Qwen2.5, Qwen3 and Gemma 3. Gated on macOS +
+//! `npu-accelerate`; the synthetic GGUFs are written at test time and removed
+//! afterwards, so CI leaves no temporary files.
 
 #![cfg(all(target_os = "macos", feature = "npu-accelerate"))]
 #![allow(dead_code)] // the shared support builders expose more than this test uses
@@ -294,6 +296,184 @@ fn chunked_continuation_prefill_keeps_token_parity() {
         "a 11-token prompt in 4-token chunks needs 3 calls, got {calls}"
     );
     assert_eq!(offloaded, cpu, "chunked offload changed the decoded tokens");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Qwen3 file whose query width is deliberately **not** `d_model`: 8 heads
+/// of 32 over a 128-wide residual (`d_model / n_head` would be 16). The loader
+/// and the offload must both read `q_dim = n_head · head_dim = 256` and
+/// `kv_dim = n_kv_head · head_dim = 128` from `attention.key_length`.
+fn write_qwen3_wide_head(dir: &std::path::Path, fmt: Format, seed: u64) -> PathBuf {
+    use weights::{generate_norm, generate_weights, Rng};
+    use writer::GgufWriter;
+
+    const D: usize = 128;
+    const N_HEAD: usize = 8;
+    const HD: usize = 32;
+    const N_KV: usize = 4;
+    const N_LAYER: usize = 2;
+    const FF: usize = 256;
+    const QD: usize = N_HEAD * HD;
+    const KD: usize = N_KV * HD;
+    const VOCAB: usize = vocab::VOCAB_SIZE;
+
+    let mut rng = Rng::new(seed);
+    let mut w = GgufWriter::new();
+    w.str("general.architecture", "qwen3");
+    let k = |s: &str| format!("qwen3.{s}");
+    w.u32(&k("block_count"), N_LAYER as u32);
+    w.u32(&k("embedding_length"), D as u32);
+    w.u32(&k("attention.head_count"), N_HEAD as u32);
+    w.u32(&k("attention.head_count_kv"), N_KV as u32);
+    w.u32(&k("attention.key_length"), HD as u32);
+    w.u32(&k("attention.value_length"), HD as u32);
+    w.u32(&k("feed_forward_length"), FF as u32);
+    w.u32(&k("context_length"), MAX_CTX as u32);
+    w.u32(&k("vocab_size"), VOCAB as u32);
+    w.u32(&k("rope.dimension_count"), HD as u32);
+    w.f32(&k("rope.freq_base"), 10_000.0);
+    w.f32(&k("attention.layer_norm_rms_epsilon"), 1e-6);
+    vocab::add_tokenizer_metadata(&mut w, "qwen2");
+    w.str(
+        "tokenizer.chat_template",
+        vocab::chat_template(vocab::TemplateKind::Qwen3),
+    );
+
+    let mat = |w: &mut GgufWriter, rng: &mut Rng, name: &str, cols: usize, rows: usize| {
+        w.add_tensor(
+            name,
+            &[cols as u64, rows as u64],
+            fmt,
+            generate_weights(fmt, cols * rows, rng),
+        );
+    };
+    let norm = |w: &mut GgufWriter, rng: &mut Rng, name: &str, n: usize| {
+        w.add_tensor(name, &[n as u64], Format::F32, generate_norm(n, rng));
+    };
+    mat(&mut w, &mut rng, "token_embd.weight", D, VOCAB);
+    for i in 0..N_LAYER {
+        let p = |name: &str| format!("blk.{i}.{name}");
+        norm(&mut w, &mut rng, &p("attn_norm.weight"), D);
+        mat(&mut w, &mut rng, &p("attn_q.weight"), D, QD);
+        mat(&mut w, &mut rng, &p("attn_k.weight"), D, KD);
+        mat(&mut w, &mut rng, &p("attn_v.weight"), D, KD);
+        norm(&mut w, &mut rng, &p("attn_q_norm.weight"), HD);
+        norm(&mut w, &mut rng, &p("attn_k_norm.weight"), HD);
+        mat(&mut w, &mut rng, &p("attn_output.weight"), QD, D);
+        norm(&mut w, &mut rng, &p("ffn_norm.weight"), D);
+        mat(&mut w, &mut rng, &p("ffn_gate.weight"), D, FF);
+        mat(&mut w, &mut rng, &p("ffn_up.weight"), D, FF);
+        mat(&mut w, &mut rng, &p("ffn_down.weight"), FF, D);
+    }
+    norm(&mut w, &mut rng, "output_norm.weight", D);
+    mat(&mut w, &mut rng, "output.weight", D, VOCAB);
+    let path = dir.join("qwen3-wide-head.gguf");
+    w.write_to_file(&path).expect("write synthetic Qwen3 F16");
+    path
+}
+
+/// Qwen2/Qwen2.5: optional Q/K/V biases applied before NeoX RoPE. F16 weights
+/// make the CPU path use exact f32 activations, so hidden and K/V are near
+/// bit-identical and the greedy tokens must match 8/8.
+#[test]
+fn qwen2_bias_neox_matches_cpu_hidden_and_decode_tokens() {
+    let dir = tmpdir("qwen2");
+    let shape = models::Dense {
+        d_model: 128,
+        n_layer: 3,
+        n_head: 8,
+        n_head_kv: 4,
+        n_ff: 256,
+        ctx: MAX_CTX,
+        tied: false,
+    };
+    let path = models::write_dense(&dir, "qwen2", Format::F16, 0x0512, shape);
+    let model = peregrine_models::open(&path).expect("open synthetic Qwen2 F16");
+    let backend = Arc::new(
+        AccelerateLlamaPrefill::from_model(&model).expect("build Accelerate Qwen2 prefill"),
+    );
+    assert_eq!(backend.name(), "accelerate-llama-prefill");
+
+    check_hidden_and_kv(&model, &backend, &PROMPT);
+
+    let (cpu, _) = decode_tokens(model.clone(), None, None);
+    let (offloaded, calls) = decode_tokens(model, Some(backend), None);
+    assert!(
+        calls >= 1,
+        "the engine never handed a Qwen2 chunk to the backend"
+    );
+    assert_eq!(
+        offloaded, cpu,
+        "Qwen2 offloaded prefill changed the decoded tokens"
+    );
+    assert!(offloaded.iter().any(|&t| t != PROMPT[PROMPT.len() - 1]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Qwen3: per-head Q/K RMSNorm before NeoX RoPE, and a wider query width than
+/// the residual (`q_dim = 256`, `d_model = 128`, `head_dim = 32`).
+#[test]
+fn qwen3_head_norm_wide_head_neox_matches_cpu_hidden_and_decode_tokens() {
+    let dir = tmpdir("qwen3");
+    let path = write_qwen3_wide_head(&dir, Format::F16, 0x0773);
+    let model = peregrine_models::open(&path).expect("open synthetic Qwen3 F16");
+    assert_eq!(model.cfg.q_dim(), 256);
+    assert_eq!(model.cfg.d_model, 128);
+    let backend = Arc::new(
+        AccelerateLlamaPrefill::from_model(&model).expect("build Accelerate Qwen3 prefill"),
+    );
+
+    check_hidden_and_kv(&model, &backend, &PROMPT);
+
+    let (cpu, _) = decode_tokens(model.clone(), None, None);
+    let (offloaded, calls) = decode_tokens(model, Some(backend), None);
+    assert!(
+        calls >= 1,
+        "the engine never handed a Qwen3 chunk to the backend"
+    );
+    assert_eq!(
+        offloaded, cpu,
+        "Qwen3 offloaded prefill changed the decoded tokens"
+    );
+    assert!(offloaded.iter().any(|&t| t != PROMPT[PROMPT.len() - 1]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Gemma 3: `√d_model` embedding scale, four RMSNorms, per-head Q/K norms,
+/// GeGLU, Gemma's attention scale, and five local (window 16 / base 10k) plus
+/// one global (base 1M) layer.
+#[test]
+fn gemma3_geglu_window_matches_cpu_hidden_and_decode_tokens() {
+    let dir = tmpdir("gemma3");
+    let shape = models::Gemma3Config {
+        d_model: 128,
+        n_layer: 6, // five local, one global with llama.cpp's default pattern
+        n_head: 8,
+        n_head_kv: 4,
+        n_ff: 256,
+        ctx: MAX_CTX,
+        sliding_window: 16,
+        rope: models::Rope::None,
+    };
+    let path = models::write_gemma3(&dir, Format::F16, 0x093, shape);
+    let model = peregrine_models::open(&path).expect("open synthetic Gemma 3 F16");
+    let backend = Arc::new(
+        AccelerateLlamaPrefill::from_model(&model).expect("build Accelerate Gemma 3 prefill"),
+    );
+
+    check_hidden_and_kv(&model, &backend, &PROMPT);
+
+    let (cpu, _) = decode_tokens(model.clone(), None, None);
+    let (offloaded, calls) = decode_tokens(model, Some(backend), None);
+    assert!(
+        calls >= 1,
+        "the engine never handed a Gemma 3 chunk to the backend"
+    );
+    assert_eq!(
+        offloaded, cpu,
+        "Gemma 3 offloaded prefill changed the decoded tokens"
+    );
+    assert!(offloaded.iter().any(|&t| t != PROMPT[PROMPT.len() - 1]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

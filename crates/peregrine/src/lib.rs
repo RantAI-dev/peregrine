@@ -212,10 +212,13 @@ pub fn describe_runtime() -> String {
     )
 }
 
-/// Build the opt-in macOS Accelerate prefill backend for a loaded model (N05).
+/// Build the opt-in macOS Accelerate prefill backend for a loaded model (N05/N06).
 ///
-/// `accelerate`/`auto` are the only choices that try the backend. A model the
-/// backend cannot serve (another architecture, YaRN, an unsupported weight
+/// `accelerate`/`auto` are the only choices that try the backend. It serves
+/// every dense causal family the engine implements — Llama (and the Mistral /
+/// SmolLM files that ship as `llama`), Qwen2/Qwen2.5, Qwen3 and Gemma 3 — with
+/// their exact bias / per-head-norm / RoPE / activation conventions. A model
+/// the backend cannot serve (another architecture, YaRN, an unsupported weight
 /// format, no framework) returns `None` and the CPU path stays in charge, so
 /// startup never fails: `auto` is silent, while an explicit `accelerate` says
 /// why it fell back. `off`, non-macOS and builds without `npu-accelerate` are
@@ -233,7 +236,7 @@ pub fn accelerate_prefill_backend(
     if !matches!(choice, NpuChoice::Accelerate | NpuChoice::Auto) {
         return None;
     }
-    match peregrine_npu::AccelerateLlamaPrefill::from_model(model) {
+    match peregrine_npu::AccelerateDensePrefill::from_model(model) {
         Ok(backend) => {
             eprintln!(
                 "peregrine: NPU prefill offload: {} (--npu {})",

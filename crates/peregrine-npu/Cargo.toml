@@ -23,7 +23,10 @@ peregrine-core = { workspace = true, default-features = false, features = ["fmt-
 # Dev-only: the handoff test loads a synthetic F16 Llama so the whole path runs
 # in CI with no model file and no runtime dependency in the shipped crate.
 [dev-dependencies]
-peregrine-models = { workspace = true, default-features = false, features = ["arch-llama"] }
+# N06's parity tests load synthetic Llama, Qwen2/Qwen3, Gemma3 and BERT files.
+# These are feature flags on the same workspace crate — no new dependency and
+# no Cargo.lock change (ADR 0002).
+peregrine-models = { workspace = true, default-features = false, features = ["arch-llama", "arch-qwen", "arch-gemma3", "arch-bert"] }
 
 [features]
 default = []
