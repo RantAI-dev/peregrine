@@ -492,8 +492,12 @@ mod tests {
 
     /// Write a one-tensor F32 GGUF, so the norm reads its weight exactly as it does in a model.
     fn norm_weights(d: usize) -> (Weights, TensorInfo, std::path::PathBuf) {
+        // Each call needs its own filename: several tests use the same `d` and run in
+        // parallel, and Windows refuses to re-open a still-mapped file (`Os { code: 1224 }`).
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "peregrine-norm-fused-{}-{d}.gguf",
+            "peregrine-norm-fused-{}-{seq}-{d}.gguf",
             std::process::id()
         ));
         let weight: Vec<f32> = (0..d).map(|i| 0.5 + (i % 7) as f32 * 0.125).collect();
