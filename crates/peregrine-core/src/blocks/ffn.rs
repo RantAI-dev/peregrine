@@ -448,6 +448,21 @@ mod tests {
         }
     }
 
+    /// Prompt rows of a padded Q5_0 pass. The padded per-256 layout is normally
+    /// decided by the tier's kernel table; opting in per row makes these tests
+    /// exercise the same layout on avx512, avx2, scalar and aarch64 alike.
+    fn prompt_acts(n: usize, nb: usize) -> Vec<QuantAct> {
+        (0..nb)
+            .map(|_| {
+                let mut a = QuantAct::with_capacity(n);
+                a.set_k_layout(true);
+                a.set_pad_k_layout(true);
+                a.prompt = true;
+                a
+            })
+            .collect()
+    }
+
     fn bits(xs: &[f32]) -> Vec<u32> {
         xs.iter().map(|x| x.to_bits()).collect()
     }
@@ -457,9 +472,8 @@ mod tests {
     /// interleaved code, scale and sum must agree to the last bit (X05 c).
     #[test]
     fn gelu_rows_q8_prefill_is_bit_identical() {
-        // A padded Q5_0 form makes `QuantAct::fill` build the per-256 layout the
-        // interleaver reads; the engine notes this at load (X01).
-        peregrine_kernels::kq8::note_padded_q5_form();
+        // Each row opts into the padded per-256 layout (see `prompt_acts`), so
+        // this test does not depend on the tier or on a process-wide form.
         let mut seed = 0x5eed_1234_5678_9abcu64;
         let mut next = || {
             seed ^= seed << 13;
@@ -473,8 +487,7 @@ mod tests {
                 let up: Vec<f32> = (0..nb * n)
                     .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
                     .collect();
-                let mut acts_ref: Vec<QuantAct> =
-                    (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                let mut acts_ref = prompt_acts(n, nb);
                 let mut up_ref = up.clone();
                 for b in 0..nb {
                     let row = &mut up_ref[b * n..(b + 1) * n];
@@ -486,8 +499,7 @@ mod tests {
                 for threads in [1usize, 4] {
                     let pool = Pool::new(threads);
                     let mut up_fused = up.clone();
-                    let mut acts_fused: Vec<QuantAct> =
-                        (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                    let mut acts_fused = prompt_acts(n, nb);
                     let mut kq = peregrine_kernels::kq::KqActs::default();
                     gelu_rows_q8_prefill(
                         n,
@@ -549,7 +561,7 @@ mod tests {
     /// The same for gpt-oss's `swiglu_oai` experts (X05 c).
     #[test]
     fn swiglu_oai_rows_q8_prefill_is_bit_identical() {
-        peregrine_kernels::kq8::note_padded_q5_form();
+        // As in the GELU test, the rows opt into the padded layout explicitly.
         let (alpha, limit) = (1.702f32, 7.0f32);
         let mut seed = 0xdead_beef_cafe_1234u64;
         let mut next = || {
@@ -567,8 +579,7 @@ mod tests {
                 let up: Vec<f32> = (0..nb * n)
                     .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
                     .collect();
-                let mut acts_ref: Vec<QuantAct> =
-                    (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                let mut acts_ref = prompt_acts(n, nb);
                 let mut gate_ref = gate.clone();
                 for b in 0..nb {
                     let row = &mut gate_ref[b * n..(b + 1) * n];
@@ -578,8 +589,7 @@ mod tests {
                 for threads in [1usize, 4] {
                     let pool = Pool::new(threads);
                     let mut gate_fused = gate.clone();
-                    let mut acts_fused: Vec<QuantAct> =
-                        (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                    let mut acts_fused = prompt_acts(n, nb);
                     let mut kq = peregrine_kernels::kq::KqActs::default();
                     swiglu_oai_rows_q8_prefill(
                         n,
