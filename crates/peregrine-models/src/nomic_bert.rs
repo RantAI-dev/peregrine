@@ -56,7 +56,7 @@ use peregrine_core::arch::{ActLayout, Architecture, Causality, Family, Loaded};
 use peregrine_core::blocks::moe::{
     expert_view, moe_ffn, MoeAct, MoeGating, MoeScratch, MoeWeights,
 };
-use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, Sched};
+use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, row_sched};
 use peregrine_core::blocks::ROW_PARALLEL;
 use peregrine_core::gguf::{Format, Gguf, TensorInfo};
 use peregrine_core::model::{Config, Linear, State, StepStats, TileStore, Weights};
@@ -674,7 +674,7 @@ fn norm_rows_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, xc, oc, ac| {
             let n = oc.len() / dim;
             peregrine_core::vmath::layer_norm_rows(xc, w, b, eps, dim, n, oc);
@@ -707,7 +707,7 @@ fn swiglu_compact(
         out,
         n_ff,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, gc, oc| {
             for (i, r) in rows.enumerate() {
                 let g = &mut gc[i * n_ff..(i + 1) * n_ff];
@@ -741,7 +741,7 @@ fn gelu_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, xc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let row = &mut xc[i * dim..(i + 1) * dim];
@@ -815,7 +815,7 @@ fn qscale_rows_par(
         q,
         qd,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, qc| {
             for v in qc.iter_mut() {
                 *v *= scale;
@@ -846,7 +846,7 @@ fn add_residual_par(
         residual,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, oc, rc| {
             for (o, &r) in oc.iter_mut().zip(rc.iter()) {
                 *o += r;
@@ -880,7 +880,7 @@ fn add_bias_residual_par(
         residual,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, oc, rc| {
             if has_bias {
                 for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
@@ -1202,7 +1202,7 @@ impl Architecture for NomicBert {
                     &mut st.v,
                     kvd,
                     nb,
-                    Sched::Static,
+                    row_sched(nb, pool.width()),
                     |_wk, rows, qc, kc, vc| {
                         for (i, r) in rows.enumerate() {
                             let src = &qkv[r * qkv_width..(r + 1) * qkv_width];

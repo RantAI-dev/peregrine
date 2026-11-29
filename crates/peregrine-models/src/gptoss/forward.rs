@@ -101,18 +101,46 @@ impl GptOss {
 
         for (li, l) in self.layers.iter().enumerate() {
             // ---- the attention's norm ----
-            peregrine_core::blocks::norm::norm_rows(
-                w,
-                &l.attn_norm,
-                dm,
-                cfg.eps,
-                &st.x,
-                &mut st.xb,
-                &mut st.acts,
+            // Fold the Q/K/V group's q8 fill into this norm's join on a
+            // fast-prompt pass (X05 B). `q8_prefill_plan` refuses any group with
+            // a LittleBit member, so a hybrid sidecar keeps its own float path.
+            let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                &[&l.wq, &l.wk, &l.wv],
+                &st.acts[..nb],
                 nb,
-                pool,
-                stats,
             );
+            let mut qkv_ready = false;
+            if let Some(padded) = qkv_plan {
+                peregrine_core::blocks::norm::norm_rows_q8_prefill(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    &mut st.kq,
+                    dm,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                qkv_ready = true;
+            } else {
+                peregrine_core::blocks::norm::norm_rows(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
             // ---- the queries, keys and values ----
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
@@ -133,20 +161,37 @@ impl GptOss {
                         out: Disjoint::new(&mut st.v),
                     },
                 ];
-                peregrine_core::blocks::linear::linear_group(
-                    w,
-                    w.lb(),
-                    &jobs,
-                    acts,
-                    xs,
-                    dm,
-                    nb,
-                    lbx,
-                    lbt,
-                    pool,
-                    stats,
-                    &mut st.kq,
-                );
+                if qkv_ready {
+                    peregrine_core::blocks::linear::linear_group_kq_ready(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        xs,
+                        dm,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                } else {
+                    peregrine_core::blocks::linear::linear_group(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        xs,
+                        dm,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                }
             }
             // ---- the rotation (no biases, no per-head norms) ----
             peregrine_core::blocks::attn::prepare_rows(
@@ -193,8 +238,26 @@ impl GptOss {
             }
             stats.ns_attn += t_attn.elapsed().as_nanos() as u64;
             // ---- the attention's output, projected back into the residual ----
-            for b in 0..nb {
-                st.acts[b].fill(&st.xb[b * qd..(b + 1) * qd]);
+            // Fold the `wo` group's q8 fill into this quantise pass (X05 B).
+            let wo_plan =
+                peregrine_core::blocks::linear::q8_prefill_plan(&[&l.wo], &st.acts[..nb], nb);
+            let mut wo_ready = false;
+            if let Some(padded) = wo_plan {
+                peregrine_core::blocks::norm::quant_rows_q8_prefill(
+                    &mut st.xb,
+                    &mut st.acts,
+                    &mut st.kq,
+                    qd,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                wo_ready = true;
+            } else {
+                for b in 0..nb {
+                    st.acts[b].fill(&st.xb[b * qd..(b + 1) * qd]);
+                }
             }
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
@@ -204,20 +267,37 @@ impl GptOss {
                     lin: &l.wo,
                     out: Disjoint::new(&mut st.xb2),
                 }];
-                peregrine_core::blocks::linear::linear_group(
-                    w,
-                    w.lb(),
-                    &jobs,
-                    acts,
-                    &st.xb,
-                    qd,
-                    nb,
-                    lbx,
-                    lbt,
-                    pool,
-                    stats,
-                    &mut st.kq,
-                );
+                if wo_ready {
+                    peregrine_core::blocks::linear::linear_group_kq_ready(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.xb,
+                        qd,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                } else {
+                    peregrine_core::blocks::linear::linear_group(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.xb,
+                        qd,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                }
             }
             // The attention output's bias (`src/llama-graph.cpp:3217-3219`).
             if let Some(bias) = &l.wo_bias {

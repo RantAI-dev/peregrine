@@ -639,18 +639,46 @@ impl Architecture for Gemma3 {
             };
 
             // ---- attention pre-norm ----
-            peregrine_core::blocks::norm::norm_rows(
-                w,
-                &l.attn_norm,
-                dm,
-                cfg.eps,
-                &st.x,
-                &mut st.xb,
-                &mut st.acts,
+            // On a fast-prompt pass whose Q/K/V group only uses the 8-bit form,
+            // interleave each four-row group into `kq` inside this norm's join
+            // (X05 B). Every other pass keeps the ordinary norm + fill sequence.
+            let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                &[&l.wq, &l.wk, &l.wv],
+                &st.acts[..nb],
                 nb,
-                pool,
-                stats,
             );
+            let mut qkv_ready = false;
+            if let Some(padded) = qkv_plan {
+                peregrine_core::blocks::norm::norm_rows_q8_prefill(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    &mut st.kq,
+                    dm,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                qkv_ready = true;
+            } else {
+                peregrine_core::blocks::norm::norm_rows(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
 
             // ---- attention QKV projections ----
             {
@@ -672,20 +700,37 @@ impl Architecture for Gemma3 {
                         out: Disjoint::new(&mut st.v),
                     },
                 ];
-                peregrine_core::blocks::linear::linear_group(
-                    w,
-                    w.lb(),
-                    &jobs,
-                    acts,
-                    xs,
-                    dm,
-                    nb,
-                    lbx,
-                    lbt,
-                    pool,
-                    stats,
-                    &mut st.kq,
-                );
+                if qkv_ready {
+                    peregrine_core::blocks::linear::linear_group_kq_ready(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        xs,
+                        dm,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                } else {
+                    peregrine_core::blocks::linear::linear_group(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        xs,
+                        dm,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                }
             }
 
             // ---- prepare rows (per-head q/k RMSNorm + RoPE) ----
@@ -750,8 +795,27 @@ impl Architecture for Gemma3 {
             stats.ns_attn += t_attn.elapsed().as_nanos() as u64;
 
             // ---- Output projection wo ----
-            for b in 0..nb {
-                st.acts[b].fill(&st.xb[b * qd..(b + 1) * qd]);
+            // The attention has already written the rows in `xb`; the plan is read
+            // before the mutable borrow of the activations (X05 B).
+            let wo_plan =
+                peregrine_core::blocks::linear::q8_prefill_plan(&[&l.wo], &st.acts[..nb], nb);
+            let mut wo_ready = false;
+            if let Some(padded) = wo_plan {
+                peregrine_core::blocks::norm::quant_rows_q8_prefill(
+                    &mut st.xb,
+                    &mut st.acts,
+                    &mut st.kq,
+                    qd,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                wo_ready = true;
+            } else {
+                for b in 0..nb {
+                    st.acts[b].fill(&st.xb[b * qd..(b + 1) * qd]);
+                }
             }
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
@@ -761,20 +825,37 @@ impl Architecture for Gemma3 {
                     lin: &l.wo,
                     out: Disjoint::new(&mut st.xb2),
                 }];
-                peregrine_core::blocks::linear::linear_group(
-                    w,
-                    w.lb(),
-                    &jobs,
-                    acts,
-                    &st.xb,
-                    qd,
-                    nb,
-                    lbx,
-                    lbt,
-                    pool,
-                    stats,
-                    &mut st.kq,
-                );
+                if wo_ready {
+                    peregrine_core::blocks::linear::linear_group_kq_ready(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.xb,
+                        qd,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                } else {
+                    peregrine_core::blocks::linear::linear_group(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.xb,
+                        qd,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                }
             }
 
             // ---- Attention post-norm and residual add ----
@@ -796,18 +877,45 @@ impl Architecture for Gemma3 {
             }
 
             // ---- feed-forward pre-norm ----
-            peregrine_core::blocks::norm::norm_rows(
-                w,
-                &l.ffn_norm,
-                dm,
-                cfg.eps,
-                &st.x,
-                &mut st.xb,
-                &mut st.acts,
+            // Fold the gate/up group's q8 fill into this norm's join on a
+            // fast-prompt pass (X05 B).
+            let gate_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                &[&l.gate, &l.up],
+                &st.acts[..nb],
                 nb,
-                pool,
-                stats,
             );
+            let mut gate_ready = false;
+            if let Some(padded) = gate_plan {
+                peregrine_core::blocks::norm::norm_rows_q8_prefill(
+                    w,
+                    &l.ffn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    &mut st.kq,
+                    dm,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                gate_ready = true;
+            } else {
+                peregrine_core::blocks::norm::norm_rows(
+                    w,
+                    &l.ffn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
 
             // ---- Gate and Up projections ----
             {
@@ -824,32 +932,70 @@ impl Architecture for Gemma3 {
                         out: Disjoint::new(&mut st.hb2),
                     },
                 ];
-                peregrine_core::blocks::linear::linear_group(
-                    w,
-                    w.lb(),
-                    &jobs,
-                    acts,
-                    &st.xb,
-                    dm,
-                    nb,
-                    lbx,
-                    lbt,
-                    pool,
-                    stats,
-                    &mut st.kq,
-                );
+                if gate_ready {
+                    peregrine_core::blocks::linear::linear_group_kq_ready(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.xb,
+                        dm,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                } else {
+                    peregrine_core::blocks::linear::linear_group(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.xb,
+                        dm,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                }
             }
 
             // ---- GeGLU activation ----
-            peregrine_core::blocks::ffn::geglu_rows(
-                ff,
-                &mut st.hb,
-                &st.hb2,
-                &mut st.acts,
-                nb,
-                pool,
-                stats,
-            );
+            // Interleave the down projection's q8 groups while the GeGLU rows
+            // are still in L1 (X05 B).
+            let down_plan =
+                peregrine_core::blocks::linear::q8_prefill_plan(&[&l.down], &st.acts[..nb], nb);
+            let mut down_ready = false;
+            if let Some(padded) = down_plan {
+                peregrine_core::blocks::ffn::geglu_rows_q8_prefill(
+                    ff,
+                    &mut st.hb,
+                    &st.hb2,
+                    &mut st.acts,
+                    &mut st.kq,
+                    ff,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                down_ready = true;
+            } else {
+                peregrine_core::blocks::ffn::geglu_rows(
+                    ff,
+                    &mut st.hb,
+                    &st.hb2,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
 
             // ---- Down projection ----
             {
@@ -860,20 +1006,37 @@ impl Architecture for Gemma3 {
                     lin: &l.down,
                     out: Disjoint::new(&mut st.xb2),
                 }];
-                peregrine_core::blocks::linear::linear_group(
-                    w,
-                    w.lb(),
-                    &jobs,
-                    acts,
-                    &st.hb,
-                    ff,
-                    nb,
-                    lbx,
-                    lbt,
-                    pool,
-                    stats,
-                    &mut st.kq,
-                );
+                if down_ready {
+                    peregrine_core::blocks::linear::linear_group_kq_ready(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.hb,
+                        ff,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                } else {
+                    peregrine_core::blocks::linear::linear_group(
+                        w,
+                        w.lb(),
+                        &jobs,
+                        acts,
+                        &st.hb,
+                        ff,
+                        nb,
+                        lbx,
+                        lbt,
+                        pool,
+                        stats,
+                        &mut st.kq,
+                    );
+                }
             }
 
             // ---- Feed-forward post-norm and residual add ----

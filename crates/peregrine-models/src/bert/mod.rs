@@ -644,7 +644,7 @@ fn add_bias_residual_par(
         residual,
         dim,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, oc, rc| {
             if has_bias {
                 for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
@@ -699,7 +699,7 @@ fn qkv_prologue(
         v,
         kvd,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, qc, kc, vc| {
             for row in qc.chunks_mut(qd) {
                 if has_bq {
@@ -764,7 +764,7 @@ fn layer_norm_rows_fill(
         acts,
         1,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, xc, oc, ac| {
             let n = oc.len() / dim;
             peregrine_core::vmath::layer_norm_rows(xc, w, b, eps, dim, n, oc);
@@ -801,7 +801,7 @@ fn bias_gelu_fill(
         acts,
         1,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, hc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let row = &mut hc[i * dim..(i + 1) * dim];

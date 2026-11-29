@@ -1,6 +1,6 @@
 //! Root-mean-square normalisation blocks.
 
-use crate::blocks::par::{for_row_chunks, for_row_chunks_2, Sched};
+use crate::blocks::par::{for_q8_prefill_groups, for_row_chunks, for_row_chunks_2, row_sched};
 use crate::blocks::ROW_PARALLEL;
 use crate::gguf::{f16, Format, TensorInfo};
 use crate::model::{StepStats, Weights};
@@ -93,7 +93,7 @@ pub fn norm_rows_f32(
         xb,
         d,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, xb_chunk| {
             for (i, b) in rows.enumerate() {
                 let out = &mut xb_chunk[i * d..(i + 1) * d];
@@ -136,7 +136,7 @@ pub fn norm_rows(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, xb_chunk, acts_chunk| {
             for (i, b) in rows.enumerate() {
                 let out = &mut xb_chunk[i * d..(i + 1) * d];
@@ -153,4 +153,83 @@ pub fn norm_rows(
     // Once per call, like the matmuls: the vector crosses the memory interface
     // once however many rows reuse it.
     stats.bytes_weights += weight.bytes();
+}
+
+/// [`norm_rows`] with the 8-bit form's four-row groups interleaved in the same
+/// join (X05 B). On a fast-prompt pass whose next matmul group reads only the
+/// 8-bit form, the caller has already asked [`crate::blocks::linear::q8_prefill_plan`];
+/// this builds exactly the buffer `fill_form` would have built, without the second
+/// fork–join, and keeps each group's quantised rows in L1 while they are copied.
+#[allow(clippy::too_many_arguments)]
+pub fn norm_rows_q8_prefill(
+    w: &Weights,
+    weight: &TensorInfo,
+    d_model: usize,
+    eps: f32,
+    x: &[f32],
+    xb: &mut [f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let d = d_model;
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        xb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |b, a, out| {
+            crate::prof::time(crate::prof::Slot::Norm, || {
+                rmsnorm_into(w, weight, eps, &x[b * d..(b + 1) * d], out)
+            });
+            crate::prof::time(crate::prof::Slot::Quant, || a.fill(out));
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+    stats.bytes_weights += weight.bytes();
+}
+
+/// The attention-output quantisation of `layer::attention_rows`, fused with the
+/// same q8 fill (X05 B). No norm here: the attention has already written `xb`.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_rows_q8_prefill(
+    xb: &mut [f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        xb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |_b, a, out| {
+            crate::prof::time(crate::prof::Slot::Quant, || a.fill(out));
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
 }
