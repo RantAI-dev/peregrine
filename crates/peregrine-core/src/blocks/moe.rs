@@ -18,7 +18,7 @@
 //! callers.
 
 use crate::blocks::ffn::{swiglu_oai_rows, swiglu_rows};
-use crate::blocks::linear::{matmul_group, MatJob, MAX_GROUP_JOBS};
+use crate::blocks::linear::{matmul_decode_multi, matmul_group, MatJob, MAX_GROUP_JOBS};
 use crate::blocks::par::{for_row_chunks_2, OutPtr, Sched};
 use crate::gguf::TensorInfo;
 use crate::model::{StepStats, Weights};
@@ -620,8 +620,9 @@ pub fn moe_ffn(
     //     projections share a single matmul fork–join. A gated expert needs two jobs (gate and up);
     //     a GELU expert has no gate and needs only its up projection. The routing already left the
     //     selected experts in slot order in `scratch.ids[0..k]`, so no counting sort is needed.
-    //     `down` stays one group per slot: each slot now holds a *different* intermediate, which
-    //     `matmul_group`'s single shared activation cannot express.
+    //     `down` reads a *different* intermediate per slot, so T02b runs all `k` of them
+    //     through `matmul_decode_multi`: one pool job, with each job given its own slot's
+    //     one activation row.
     if nb == 1 && k <= MAX_FUSED_EXPERTS {
         let ffn = n_ff;
         let gated = !mw.gate.is_empty();
@@ -741,26 +742,46 @@ pub fn moe_ffn(
             ),
         }
 
-        // The down projections write straight into their slot, already in weighted-sum order.
-        for s in 0..k {
-            let e = scratch.ids[s] as usize;
-            {
-                let jobs = [MatJob {
-                    w: &mw.down[e],
-                    out: OutPtr::new(&mut scratch.slots[s * d_model..(s + 1) * d_model]),
+        // All `k` down projections write into disjoint slots and read disjoint one-row
+        // activations, so they share one fork–join (T02b). `matmul_decode_multi` hands
+        // each job the same `(acts, nb = 1)` its old `matmul_group` call had, so every
+        // output is the same bit, at one thread or many.
+        {
+            let MoeScratch {
+                slots,
+                acts_ffn,
+                ids,
+                kq,
+                ..
+            } = &mut *scratch;
+            let mut rest = &mut slots[..k * d_model];
+            let (slot0, tail) = rest.split_at_mut(d_model);
+            rest = tail;
+            let first = MatJob {
+                w: &mw.down[ids[0] as usize],
+                out: OutPtr::new(slot0),
+                rows: None,
+            };
+            let mut jobs = [first; MAX_FUSED_EXPERTS];
+            let mut acts: [&QuantAct; MAX_FUSED_EXPERTS] = [&acts_ffn[0]; MAX_FUSED_EXPERTS];
+            for s in 0..k {
+                acts[s] = &acts_ffn[s];
+                if s == 0 {
+                    continue;
+                }
+                let (chunk, tail) = rest.split_at_mut(d_model);
+                rest = tail;
+                jobs[s] = MatJob {
+                    w: &mw.down[ids[s] as usize],
+                    out: OutPtr::new(chunk),
                     rows: None,
-                }];
-                matmul_group(
-                    w,
-                    &jobs,
-                    &scratch.acts_ffn[s..s + 1],
-                    1,
-                    pool,
-                    st,
-                    &mut scratch.kq,
-                );
+                };
             }
-            if let Some(bias) = mw.expert_bias {
+            matmul_decode_multi(w, &jobs[..k], &acts[..k], pool, st, kq);
+        }
+        if let Some(bias) = mw.expert_bias {
+            for s in 0..k {
+                let e = scratch.ids[s] as usize;
                 let d = &bias[e].down;
                 let row = &mut scratch.slots[s * d_model..(s + 1) * d_model];
                 for i in 0..d_model {

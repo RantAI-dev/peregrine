@@ -767,37 +767,6 @@ fn add_bias(out: &mut [f32], dim: usize, nb: usize, bias: &[f32]) {
     }
 }
 
-/// `out[row][i] = (out[row][i] + bias[i]) + residual[row][i]`.
-#[inline]
-fn add_bias_residual(out: &mut [f32], residual: &[f32], bias: &[f32], dim: usize) {
-    if bias.iter().all(|&b| b == 0.0) {
-        for (o, &r) in out.iter_mut().zip(residual) {
-            *o += r;
-        }
-        return;
-    }
-    for (row, res) in out.chunks_mut(dim).zip(residual.chunks_exact(dim)) {
-        for ((o, &b), &r) in row.iter_mut().zip(bias).zip(res) {
-            *o = (*o + b) + r;
-        }
-    }
-}
-
-/// [`add_bias_residual`] with an optional bias: llama.cpp's graph has no bias add
-/// at all when the tensor is absent, which is a different f32 operation from adding
-/// zero (`-0.0 + 0.0` is `+0.0`).
-#[inline]
-fn add_opt_bias_residual(out: &mut [f32], residual: &[f32], bias: Option<&[f32]>, dim: usize) {
-    match bias {
-        Some(b) => add_bias_residual(out, residual, b, dim),
-        None => {
-            for (o, &r) in out.iter_mut().zip(residual) {
-                *o += r;
-            }
-        }
-    }
-}
-
 /// `q[row][i] *= scale` over the pool (S4.9u). Rows are independent, so which thread
 /// scales a row cannot change its bits; the multiply is the serial loop's own.
 fn qscale_rows_par(
@@ -819,79 +788,6 @@ fn qscale_rows_par(
         |_wk, _rows, qc| {
             for v in qc.iter_mut() {
                 *v *= scale;
-            }
-        },
-    );
-    if parallel {
-        stats.barriers += 1;
-    }
-}
-
-/// `out[row][i] += residual[row][i]` over the pool (S4.9u): the layer's second
-/// residual reads the same row on the same worker, and the add is the serial loop's.
-fn add_residual_par(
-    pool: &Pool,
-    stats: &mut StepStats,
-    out: &mut [f32],
-    residual: &mut [f32],
-    dim: usize,
-    nb: usize,
-) {
-    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
-    for_row_chunks_2(
-        pool,
-        parallel,
-        out,
-        dim,
-        residual,
-        dim,
-        nb,
-        Sched::Static,
-        |_wk, _rows, oc, rc| {
-            for (o, &r) in oc.iter_mut().zip(rc.iter()) {
-                *o += r;
-            }
-        },
-    );
-    if parallel {
-        stats.barriers += 1;
-    }
-}
-
-/// `out[row][i] = (out[row][i] + bias[i]) + residual[row][i]` over the pool
-/// (S4.9u). One row's bias walk and residual walk stay on one worker; the operation
-/// order is the serial walk's, and an all-zero bias still skips so a `-0.0` stays.
-fn add_bias_residual_par(
-    pool: &Pool,
-    stats: &mut StepStats,
-    out: &mut [f32],
-    residual: &mut [f32],
-    bias: &[f32],
-    dim: usize,
-    nb: usize,
-) {
-    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
-    let has_bias = !bias.iter().all(|&b| b == 0.0);
-    for_row_chunks_2(
-        pool,
-        parallel,
-        out,
-        dim,
-        residual,
-        dim,
-        nb,
-        Sched::Static,
-        |_wk, _rows, oc, rc| {
-            if has_bias {
-                for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
-                    for ((o, &b), &r) in row.iter_mut().zip(bias).zip(res) {
-                        *o = (*o + b) + r;
-                    }
-                }
-            } else {
-                for (o, &r) in oc.iter_mut().zip(rc.iter()) {
-                    *o += r;
-                }
             }
         },
     );
@@ -1287,29 +1183,27 @@ impl Architecture for NomicBert {
                 dm,
                 &mut st.kq,
             );
-            add_bias_residual_par(
+            // The attention bias+residual and the norm share one pass (T03); the
+            // add keeps its `(v + bias) + residual` order, so no bit changes.
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.x[..nb * dm],
-                &l.bo,
                 dm,
-                nb,
-            );
-            norm_rows_fill(
-                pool,
-                stats,
-                &mut st.xb2,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.x[..nb * dm],
+                Some(&l.bo),
                 &l.attn_norm_w,
                 &l.attn_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.xb,
                 &mut st.acts,
             );
 
             // ---- the feed-forward: the family's one branch ----
+            // The FFN's optional down bias travels to the fused output norm below
+            // (T03): it is added before the residual, in the original order.
+            let mut ffn_bias: Option<&[f32]> = None;
             match &l.ffn {
                 NomicFfn::SwiGlu { gate, up, down } => {
                     // The gate and up projections read the same normed rows.
@@ -1364,14 +1258,7 @@ impl Architecture for NomicBert {
                         dm,
                         &mut st.kq,
                     );
-                    add_residual_par(
-                        pool,
-                        stats,
-                        &mut st.xb2[..nb * dm],
-                        &mut st.xb[..nb * dm],
-                        dm,
-                        nb,
-                    );
+                    // The second residual is folded into the layer's output norm below.
                 }
                 NomicFfn::Gelu {
                     up,
@@ -1413,12 +1300,7 @@ impl Architecture for NomicBert {
                         dm,
                         &mut st.kq,
                     );
-                    add_opt_bias_residual(
-                        &mut st.xb2[..nb * dm],
-                        &st.xb[..nb * dm],
-                        down_b.as_deref(),
-                        dm,
-                    );
+                    ffn_bias = down_b.as_deref();
                 }
                 NomicFfn::Moe {
                     router,
@@ -1462,20 +1344,22 @@ impl Architecture for NomicBert {
                         pool,
                         stats,
                     );
-                    for i in 0..nb * dm {
-                        st.xb2[i] += st.xb[i];
-                    }
                 }
             }
 
-            norm_rows_fill(
+            // Every FFN variant leaves its output in `xb2` and its residual in
+            // `xb`; the layer's output norm adds them in the same pass (T03),
+            // with the Gelu branch's optional down bias applied first.
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2,
+                dm,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.xb[..nb * dm],
+                ffn_bias,
                 &l.out_norm_w,
                 &l.out_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.x,
                 &mut st.acts,

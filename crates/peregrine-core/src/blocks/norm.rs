@@ -216,6 +216,129 @@ pub fn resid_norm_rows(
     stats.bytes_weights += weight.bytes();
 }
 
+/// For every batch row: add `resid[b]` into `x[b]`, then bias-less LayerNorm the
+/// sum into `out[b]`, in one parallel pass.
+///
+/// This is ModernBERT's post-attention residual followed by its weight-only
+/// `ffn_norm`. The add is element by element in `x`'s order and the norm is the
+/// same `vmath::layer_norm_rows_nobias` call `norm_rows_nobias` makes, so every
+/// byte of `x` and `out` is bit-identical to running the two passes separately.
+#[allow(clippy::too_many_arguments)]
+pub fn resid_norm_rows_nobias(
+    pool: &Pool,
+    stats: &mut StepStats,
+    dim: usize,
+    eps: f32,
+    x: &mut [f32],
+    resid: &[f32],
+    w: &[f32],
+    nb: usize,
+    out: &mut [f32],
+) {
+    assert!(x.len() >= nb * dim, "the residual rows are too short");
+    assert!(resid.len() >= nb * dim, "the addend rows are too short");
+    assert!(out.len() >= nb * dim, "the norm rows are too short");
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_row_chunks_2(
+        pool,
+        parallel,
+        x,
+        dim,
+        out,
+        dim,
+        nb,
+        Sched::Static,
+        |_wk, rows, x_chunk, out_chunk| {
+            let n = rows.len();
+            for (i, b) in rows.enumerate() {
+                let row = &mut x_chunk[i * dim..(i + 1) * dim];
+                let addend = &resid[b * dim..(b + 1) * dim];
+                crate::prof::time(crate::prof::Slot::Resid, || {
+                    for (v, r) in row.iter_mut().zip(addend) {
+                        *v += *r;
+                    }
+                });
+            }
+            crate::prof::time(crate::prof::Slot::Norm, || {
+                crate::vmath::layer_norm_rows_nobias(x_chunk, w, eps, dim, n, out_chunk)
+            });
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+/// For every batch row: add `resid[b]` (and, optionally, a projection bias) into
+/// `x[b]`, then LayerNorm the sum into `out[b]` and quantise `out` into `acts[b]`,
+/// in one parallel pass.
+///
+/// This is the encoder families' residual + output-norm pair: the add is the
+/// element-by-element `(v + bias) + resid` of `add_bias_residual_par`, and the
+/// norm and activation fill are `vmath::layer_norm_rows`'s, so every byte is
+/// bit-identical to the two passes it replaces.
+#[allow(clippy::too_many_arguments)]
+pub fn resid_layer_norm_rows_fill(
+    pool: &Pool,
+    stats: &mut StepStats,
+    dim: usize,
+    eps: f32,
+    x: &mut [f32],
+    resid: &[f32],
+    add_bias: Option<&[f32]>,
+    w: &[f32],
+    norm_b: &[f32],
+    nb: usize,
+    out: &mut [f32],
+    acts: &mut [QuantAct],
+) {
+    assert!(x.len() >= nb * dim, "the residual rows are too short");
+    assert!(resid.len() >= nb * dim, "the addend rows are too short");
+    assert!(out.len() >= nb * dim, "the norm rows are too short");
+    assert!(acts.len() >= nb, "the activation rows are too short");
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    let has_bias = add_bias.is_some_and(|b| !b.iter().all(|&v| v == 0.0));
+    for_row_chunks_3(
+        pool,
+        parallel,
+        x,
+        dim,
+        out,
+        dim,
+        acts,
+        1,
+        nb,
+        Sched::Static,
+        |_wk, rows, xc, oc, ac| {
+            let base = rows.start * dim;
+            let end = rows.end * dim;
+            let res = &resid[base..end];
+            match add_bias {
+                Some(bias) if has_bias => {
+                    for (row, r) in xc.chunks_mut(dim).zip(res.chunks_exact(dim)) {
+                        for ((v, &b), &rv) in row.iter_mut().zip(bias).zip(r) {
+                            *v = (*v + b) + rv;
+                        }
+                    }
+                }
+                _ => {
+                    for (v, &r) in xc.iter_mut().zip(res) {
+                        *v += r;
+                    }
+                }
+            }
+            let n = rows.len();
+            crate::vmath::layer_norm_rows(xc, w, norm_b, eps, dim, n, oc);
+            for (i, a) in ac.iter_mut().enumerate() {
+                a.fill(&oc[i * dim..(i + 1) * dim]);
+            }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +514,192 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Fusing an encoder's bias+residual add into its norm must not change one bit
+    /// of the accumulator, the normalised rows or the quantised activations.
+    #[test]
+    fn resid_layer_norm_rows_fill_is_bit_identical() {
+        let d = 64;
+        for nb in [1usize, 8, ROW_PARALLEL] {
+            let x: Vec<f32> = (0..nb * d)
+                .map(|i| ((i * 29) % 97) as f32 * 0.01 - 0.5)
+                .collect();
+            let resid: Vec<f32> = (0..nb * d)
+                .map(|i| ((i * 13) % 79) as f32 * 0.02 - 0.8)
+                .collect();
+            let add_bias: Vec<f32> = (0..d).map(|i| (i % 3) as f32 * 0.01).collect();
+            let w: Vec<f32> = (0..d).map(|i| 0.5 + (i % 7) as f32 * 0.125).collect();
+            let b: Vec<f32> = (0..d).map(|i| (i % 5) as f32 * 0.01 - 0.02).collect();
+            for bias in [None, Some(add_bias.as_slice())] {
+                for threads in [1usize, 4] {
+                    let pool = Pool::new(threads);
+                    let mut x_ref = x.clone();
+                    match bias {
+                        Some(ab) => {
+                            for (row, r) in x_ref.chunks_mut(d).zip(resid.chunks_exact(d)) {
+                                for ((v, &bv), &rv) in row.iter_mut().zip(ab).zip(r) {
+                                    *v = (*v + bv) + rv;
+                                }
+                            }
+                        }
+                        None => {
+                            for (v, &r) in x_ref.iter_mut().zip(&resid) {
+                                *v += r;
+                            }
+                        }
+                    }
+                    let mut out_ref = vec![0.0f32; nb * d];
+                    let mut acts_ref: Vec<QuantAct> =
+                        (0..nb).map(|_| QuantAct::with_capacity(d)).collect();
+                    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+                    for_row_chunks_2(
+                        &pool,
+                        parallel,
+                        &mut out_ref,
+                        d,
+                        &mut acts_ref,
+                        1,
+                        nb,
+                        Sched::Static,
+                        |_wk, rows, oc, ac| {
+                            let n = rows.len();
+                            crate::vmath::layer_norm_rows(
+                                &x_ref[rows.start * d..rows.end * d],
+                                &w,
+                                &b,
+                                1e-5,
+                                d,
+                                n,
+                                oc,
+                            );
+                            for (i, a) in ac.iter_mut().enumerate() {
+                                a.fill(&oc[i * d..(i + 1) * d]);
+                            }
+                        },
+                    );
+
+                    let mut x_fused = x.clone();
+                    let mut out_fused = vec![0.0f32; nb * d];
+                    let mut acts_fused: Vec<QuantAct> =
+                        (0..nb).map(|_| QuantAct::with_capacity(d)).collect();
+                    let mut st_fused = StepStats::default();
+                    resid_layer_norm_rows_fill(
+                        &pool,
+                        &mut st_fused,
+                        d,
+                        1e-5,
+                        &mut x_fused,
+                        &resid,
+                        bias,
+                        &w,
+                        &b,
+                        nb,
+                        &mut out_fused,
+                        &mut acts_fused,
+                    );
+
+                    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+                    assert_eq!(
+                        bits(&x_fused),
+                        bits(&x_ref),
+                        "x, nb={nb}, threads={threads}"
+                    );
+                    assert_eq!(
+                        bits(&out_fused),
+                        bits(&out_ref),
+                        "out, nb={nb}, threads={threads}"
+                    );
+                    for i in 0..nb {
+                        assert_eq!(
+                            act_bits(&acts_fused[i]),
+                            act_bits(&acts_ref[i]),
+                            "acts[{i}], nb={nb}, threads={threads}"
+                        );
+                    }
+                    // The fused call replaces two fork-joins with one; the
+                    // arithmetic (and every bit) is what is compared here.
+                }
+            }
+        }
+    }
+
+    /// Fusing ModernBERT's post-attention add into its weight-only norm must not
+    /// change one bit of the residual rows or the normalised rows.
+    #[test]
+    fn resid_norm_rows_nobias_is_bit_identical_to_resid_then_norm() {
+        let d = 64;
+        for nb in [1usize, 8, ROW_PARALLEL] {
+            let x: Vec<f32> = (0..nb * d)
+                .map(|i| ((i * 37) % 101) as f32 * 0.01 - 0.5)
+                .collect();
+            let resid: Vec<f32> = (0..nb * d)
+                .map(|i| ((i * 19) % 83) as f32 * 0.02 - 0.8)
+                .collect();
+            let w: Vec<f32> = (0..d).map(|i| 0.5 + (i % 5) as f32 * 0.25).collect();
+            for threads in [1usize, 2, 4] {
+                let pool = Pool::new(threads);
+                let mut x_ref = x.clone();
+                for (v, r) in x_ref.iter_mut().zip(&resid) {
+                    *v += *r;
+                }
+                let mut out_ref = vec![0.0f32; nb * d];
+                let mut st_ref = StepStats::default();
+                let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+                for_row_chunks(
+                    &pool,
+                    parallel,
+                    &mut out_ref,
+                    d,
+                    nb,
+                    Sched::Static,
+                    |_wk, rows, oc| {
+                        let n = rows.len();
+                        crate::vmath::layer_norm_rows_nobias(
+                            &x_ref[rows.start * d..rows.end * d],
+                            &w,
+                            1e-5,
+                            d,
+                            n,
+                            oc,
+                        );
+                    },
+                );
+
+                let mut x_fused = x.clone();
+                let mut out_fused = vec![0.0f32; nb * d];
+                let mut st_fused = StepStats::default();
+                resid_norm_rows_nobias(
+                    &pool,
+                    &mut st_fused,
+                    d,
+                    1e-5,
+                    &mut x_fused,
+                    &resid,
+                    &w,
+                    nb,
+                    &mut out_fused,
+                );
+
+                let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+                assert_eq!(
+                    bits(&x_fused),
+                    bits(&x_ref),
+                    "x, nb={nb}, threads={threads}"
+                );
+                assert_eq!(
+                    bits(&out_fused),
+                    bits(&out_ref),
+                    "out, nb={nb}, threads={threads}"
+                );
+                if parallel {
+                    st_ref.barriers += 1;
+                }
+                assert_eq!(
+                    st_fused.barriers, st_ref.barriers,
+                    "barriers, nb={nb}, threads={threads}"
+                );
+            }
+        }
     }
 }

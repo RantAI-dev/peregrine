@@ -197,11 +197,55 @@ pub fn matmul_group(
         let mut p = b0;
         while p < run_end {
             let n = cap.min(run_end - p);
-            matmul_block(w, jobs, &acts[p..p + n], n, p, pool, st, kq);
+            matmul_block(w, jobs, &acts[p..p + n], n, p, pool, st, kq, None);
             p += n;
         }
         b0 = run_end;
     }
+    st.ns_matmul += t0.elapsed().as_nanos() as u64;
+}
+
+/// [`matmul_group`] for a decode step whose jobs read *different* activation rows.
+///
+/// The MoE decode path selects `k` experts, each with its own intermediate row, so
+/// `matmul_group`'s single shared activation cannot express their `down`
+/// projections: calling it `k` times costs `k` fork–joins (T02b). This helper gives
+/// job `s` only slot `s`'s one activation and runs the whole concatenated row space
+/// in one job. `matmul_block` is the single source of kernel dispatch: each job
+/// sees exactly the `(acts, nb)` it would have seen in its own one-row call, so the
+/// result is bit-identical to `k` calls of `matmul_group(..., nb = 1)`.
+pub fn matmul_decode_multi(
+    w: &Weights,
+    jobs: &[MatJob],
+    acts: &[&QuantAct],
+    pool: &Pool,
+    st: &mut StepStats,
+    kq: &mut peregrine_kernels::kq::KqActs,
+) {
+    assert!(
+        !jobs.is_empty() && jobs.len() == acts.len() && jobs.len() <= MAX_GROUP_JOBS,
+        "a decode group needs one activation per job, at most {MAX_GROUP_JOBS}"
+    );
+    let t0 = Instant::now();
+    for j in jobs {
+        let n = j.w.dims[0] as usize;
+        st.bytes_weights += (j.rows() * row_bytes(j.w.kind, n)) as u64;
+    }
+    let mut slices: [&[QuantAct]; MAX_GROUP_JOBS] = [&[]; MAX_GROUP_JOBS];
+    for (d, a) in slices.iter_mut().zip(acts) {
+        *d = std::slice::from_ref(a);
+    }
+    matmul_block(
+        w,
+        jobs,
+        std::slice::from_ref(acts[0]),
+        1,
+        0,
+        pool,
+        st,
+        kq,
+        Some(&slices[..jobs.len()]),
+    );
     st.ns_matmul += t0.elapsed().as_nanos() as u64;
 }
 
@@ -278,21 +322,35 @@ fn matmul_block(
     pool: &Pool,
     st: &mut StepStats,
     kq: &mut peregrine_kernels::kq::KqActs,
+    per_job_acts: Option<&[&[QuantAct]]>,
 ) {
     assert!(
         nb <= MAX_BATCH,
         "batch of {nb} exceeds the matmul scratch of {MAX_BATCH}"
     );
+    if let Some(per) = per_job_acts {
+        assert!(
+            per.len() == jobs.len(),
+            "a per-job batch needs one activation slice per job"
+        );
+        assert!(
+            per.iter().all(|a| a.len() == 1),
+            "the decode MoE path has one activation per job"
+        );
+    }
     let total: usize = jobs.iter().map(|j| j.rows()).sum();
     let acts = &acts[..nb];
     // Every activation row of this block carries the same kind (matmul_group splits
     // a mixed pass into runs): true is a prompt row the fast mode may re-round.
-    let fast_row = acts[0].prompt;
+    // A per-job decode group's activations are all filled by the same caller, so
+    // their kinds agree too.
+    let act0 = &per_job_acts.map_or(acts, |per| per[0])[0];
+    let fast_row = act0.prompt;
     // Each matrix's kernel is chosen once, from the kernel table: by format, storage (tiles or rows),
     // activation layout and CPU. Tiled matrices are worked in whole 16-row tiles, so every range below
     // starts and ends on one.
     let mk = MatKernels::get();
-    let act_ptq1 = acts[0].ptq1;
+    let act_ptq1 = act0.ptq1;
     // A fixed array of paths, no allocation per call: up to `MAX_GROUP_JOBS` matrices (the MoE
     // decode path fuses every selected expert's gate and up into one group).
     assert!(
@@ -325,11 +383,11 @@ fn matmul_block(
     // matrix whose row stops inside its last 256-weight super-block (Q5_0's
     // 896-wide rows) needs a padded buffer of its own, so the exact kernels keep
     // the unpadded one they had (S5.4f).
-    let q8_plain = acts[0].prompt
+    let q8_plain = act0.prompt
         && jobs
             .iter()
             .any(|j| j.w.q8_off.is_some() && (j.w.dims[0] as usize).is_multiple_of(256));
-    let q8_pad = acts[0].prompt
+    let q8_pad = act0.prompt
         && jobs
             .iter()
             .any(|j| j.w.q8_off.is_some() && !(j.w.dims[0] as usize).is_multiple_of(256));
@@ -343,7 +401,15 @@ fn matmul_block(
     // The rows `lo..hi` of the concatenated row space.
     let rows_range = |lo: usize, hi: usize, tmp: &mut [f32; MAX_BATCH]| {
         let mut off = 0usize;
-        for (j, &path) in jobs.iter().zip(paths) {
+        for (ji, (j, &path)) in jobs.iter().zip(paths).enumerate() {
+            // A shared group uses one activation batch for every job. A decode MoE
+            // group gives job `s` only slot `s`'s one activation row; every kernel
+            // below then sees exactly the same `(acts, nb)` it saw in its own
+            // `matmul_group` call, so the arithmetic — and every bit — is the same.
+            let (acts, nb) = match per_job_acts {
+                Some(per) => (per[ji], 1),
+                None => (acts, nb),
+            };
             let n = j.w.dims[0] as usize;
             let rows = j.rows();
             let (a, z) = (lo.max(off), hi.min(off + rows));
@@ -661,7 +727,7 @@ fn matmul_block(
     // activation-row block) units — the units the kernel itself would have used, so
     // distributing them changes neither the work nor a bit of the result. Every
     // other group (and a mixed one) keeps the row partition above.
-    if paths.iter().all(|&p| p == MatPath::FloatPanels) {
+    if per_job_acts.is_none() && paths.iter().all(|&p| p == MatPath::FloatPanels) {
         fp_group(w, jobs, acts, nb, b0, pool, st);
         return;
     }

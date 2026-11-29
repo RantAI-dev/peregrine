@@ -645,78 +645,6 @@ fn add_bias3_par(
     }
 }
 
-/// [`add_bias_residual`] over the pool (S4.9u): the bias walk and the residual walk of
-/// one row stay on one worker, and the operation order (`(o + b) + r`) is unchanged.
-fn add_bias_residual_par(
-    pool: &Pool,
-    stats: &mut StepStats,
-    out: &mut [f32],
-    residual: &mut [f32],
-    bias: &[f32],
-    dim: usize,
-    nb: usize,
-) {
-    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
-    let has_bias = !bias.iter().all(|&b| b == 0.0);
-    for_row_chunks_2(
-        pool,
-        parallel,
-        out,
-        dim,
-        residual,
-        dim,
-        nb,
-        Sched::Static,
-        |_wk, _rows, oc, rc| {
-            if has_bias {
-                for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
-                    for ((o, &b), &r) in row.iter_mut().zip(bias).zip(res) {
-                        *o = (*o + b) + r;
-                    }
-                }
-            } else {
-                for (o, &r) in oc.iter_mut().zip(rc.iter()) {
-                    *o += r;
-                }
-            }
-        },
-    );
-    if parallel {
-        stats.barriers += 1;
-    }
-}
-
-/// `out[row][i] += residual[row][i]` over the pool (S4.9u), for the optional second
-/// residual (`attn_norm_2`) this family's code path can carry.
-fn add_residual_par(
-    pool: &Pool,
-    stats: &mut StepStats,
-    out: &mut [f32],
-    residual: &mut [f32],
-    dim: usize,
-    nb: usize,
-) {
-    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
-    for_row_chunks_2(
-        pool,
-        parallel,
-        out,
-        dim,
-        residual,
-        dim,
-        nb,
-        Sched::Static,
-        |_wk, _rows, oc, rc| {
-            for (o, &r) in oc.iter_mut().zip(rc.iter()) {
-                *o += r;
-            }
-        },
-    );
-    if parallel {
-        stats.barriers += 1;
-    }
-}
-
 impl Architecture for JinaBert {
     fn causality(&self) -> Causality {
         Causality::Bidirectional
@@ -1029,44 +957,34 @@ impl Architecture for JinaBert {
                     &mut st.kq,
                 );
             }
-            add_bias_residual_par(
+            // The attention bias+residual and the norm share one pass (T03); the
+            // add keeps its `(v + bias) + residual` order, so no bit changes.
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.x[..nb * dm],
-                &l.bo,
                 dm,
-                nb,
-            );
-            norm_fill(
-                pool,
-                stats,
-                &mut st.xb2,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.x[..nb * dm],
+                Some(&l.bo),
                 &l.attn_out_norm_w,
                 &l.attn_out_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.xb,
                 &mut st.acts,
             );
             if let Some((nw, nbias)) = &l.attn_norm_2 {
-                add_residual_par(
+                // The optional second residual and its norm share one pass (T03).
+                peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                     pool,
                     stats,
-                    &mut st.xb[..nb * dm],
-                    &mut st.x[..nb * dm],
                     dm,
-                    nb,
-                );
-                norm_fill(
-                    pool,
-                    stats,
-                    &mut st.xb,
+                    cfg.eps,
+                    &mut st.xb[..nb * dm],
+                    &st.x[..nb * dm],
+                    None,
                     nw,
                     nbias,
-                    cfg.eps,
-                    dm,
                     nb,
                     &mut st.xb2,
                     &mut st.acts,
@@ -1165,25 +1083,18 @@ impl Architecture for JinaBert {
                 );
             }
             // `x = down + ffn_inp`, where `ffn_inp` is the normed row in `st.xb`.
-            add_bias_residual_par(
-                pool,
-                stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.xb[..nb * dm],
-                &l.down_b,
-                dm,
-                nb,
-            );
-
             // `layer_output_norm` is the layer's output: this family has no final norm.
-            norm_fill(
+            // The down bias+residual and this norm share one pass (T03).
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2,
+                dm,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.xb[..nb * dm],
+                Some(&l.down_b),
                 &l.out_norm_w,
                 &l.out_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.x,
                 &mut st.acts,

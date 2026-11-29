@@ -573,12 +573,30 @@ impl Qwen35 {
                     );
                 }
             }
-            for i in 0..nb * d {
-                x[i] += xb2[i];
-            }
-
             // ---- feed-forward ----
-            {
+            if self.rot.is_none() {
+                // A plain Qwen 3.5 file has no Hadamard rotation: the norm is an
+                // ordinary RMSNorm + quantise, so the post-mixer residual and the
+                // norm share one pass (T03). A rotated file keeps the pre-rotation
+                // norm below: its `RowPrep` is a `Sync` closure and cannot add into
+                // the residual stream in place.
+                blocks::norm::resid_norm_rows(
+                    w,
+                    &l.post_norm,
+                    d,
+                    c.eps,
+                    x,
+                    xb2,
+                    xb,
+                    acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            } else {
+                for i in 0..nb * d {
+                    x[i] += xb2[i];
+                }
                 let nw: &TensorInfo = &l.post_norm;
                 let pre = |b: usize, row: &mut [f32]| {
                     blocks::norm::rmsnorm_into(w, nw, c.eps, &x[b * d..(b + 1) * d], row)

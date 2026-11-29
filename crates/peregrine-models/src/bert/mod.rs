@@ -621,49 +621,6 @@ fn add_bias(out: &mut [f32], dim: usize, nb: usize, bias: &[f32]) {
     }
 }
 
-/// `out[row][i] = (out[row][i] + bias[i]) + residual[row][i]` over the pool
-/// (`S4.9r`): rows are independent, so which thread computes a row cannot change its
-/// bits. The bias walk and the residual walk are the same memory (S4.9h); a projection
-/// whose bias is all zero skips the bias add, as [`add_bias`] does, so a `-0.0` stays.
-fn add_bias_residual_par(
-    pool: &Pool,
-    stats: &mut StepStats,
-    out: &mut [f32],
-    residual: &mut [f32],
-    bias: &[f32],
-    dim: usize,
-    nb: usize,
-) {
-    let parallel = nb >= peregrine_core::blocks::ROW_PARALLEL && pool.width() > 1;
-    let has_bias = !bias.iter().all(|&b| b == 0.0);
-    peregrine_core::blocks::par::for_row_chunks_2(
-        pool,
-        parallel,
-        out,
-        dim,
-        residual,
-        dim,
-        nb,
-        peregrine_core::blocks::par::Sched::Static,
-        |_wk, _rows, oc, rc| {
-            if has_bias {
-                for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
-                    for ((o, &b), &r) in row.iter_mut().zip(bias).zip(res) {
-                        *o = (*o + b) + r;
-                    }
-                }
-            } else {
-                for (o, &r) in oc.iter_mut().zip(rc.iter()) {
-                    *o += r;
-                }
-            }
-        },
-    );
-    if parallel {
-        stats.barriers += 1;
-    }
-}
-
 /// The q/k/v prologue of one layer in one pool task (`S4.9r`): each row takes its
 /// projection's bias, and the query row its `1/√head_dim` scale — the same two
 /// operations on the same values, row by row, as the serial walk it replaces.
@@ -1135,23 +1092,18 @@ impl Architecture for Bert {
                 &mut st.kq,
                 |_, _| {},
             );
-            add_bias_residual_par(
+            // The attention bias+residual and the norm share one pass (T03); the
+            // add keeps its `(v + bias) + residual` order, so no bit changes.
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.x[..nb * dm],
-                &l.bo,
                 dm,
-                nb,
-            );
-            layer_norm_rows_fill(
-                pool,
-                stats,
-                &mut st.xb2,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.x[..nb * dm],
+                Some(&l.bo),
                 &l.attn_norm_w,
                 &l.attn_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.xb,
                 &mut st.acts,
@@ -1199,25 +1151,19 @@ impl Architecture for Bert {
                     &mut st.kq,
                 );
             }
-            add_bias_residual_par(
-                pool,
-                stats,
-                &mut st.xb2[..nb * dm],
-                &mut st.xb[..nb * dm],
-                &l.down_b,
-                dm,
-                nb,
-            );
             // The layer's output is its normalised value: the next layer applies no
             // pre-norm, so `st.x` and the activation rows are its input directly.
-            layer_norm_rows_fill(
+            // The down bias+residual and this norm share one pass (T03).
+            peregrine_core::blocks::norm::resid_layer_norm_rows_fill(
                 pool,
                 stats,
-                &mut st.xb2,
+                dm,
+                cfg.eps,
+                &mut st.xb2[..nb * dm],
+                &st.xb[..nb * dm],
+                Some(&l.down_b),
                 &l.out_norm_w,
                 &l.out_norm_b,
-                cfg.eps,
-                dm,
                 nb,
                 &mut st.x,
                 &mut st.acts,
