@@ -143,15 +143,30 @@ pub fn q8_prefill_plan(lins: &[&Linear], acts: &[QuantAct], nb: usize) -> Option
     if nb == 0 || nb > MAX_BATCH || nb > acts.len() || lins.is_empty() || lins.len() > 4 {
         return None;
     }
-    if !acts[..nb].iter().all(|a| a.prompt) {
-        return None;
-    }
     let mut tis: [Option<&TensorInfo>; 4] = [None; 4];
     for (t, lin) in tis.iter_mut().zip(lins.iter()) {
         *t = lin.dense();
     }
-    let ts = &tis[..lins.len()];
-    if ts.iter().any(|t| t.is_none()) {
+    q8_prefill_plan_inner(&tis[..lins.len()], acts, nb)
+}
+
+/// [`q8_prefill_plan`] for callers that hold plain tensors rather than
+/// [`Linear`]s — the MoE block's expert views and the hybrid pass's matrices.
+/// Both share the one rule so a fused fill can never disagree with the matmul
+/// that reads it ([`matmul_group_kq_ready`]).
+pub fn q8_prefill_plan_tensors(ts: &[&TensorInfo], acts: &[QuantAct], nb: usize) -> Option<bool> {
+    if nb == 0 || nb > MAX_BATCH || nb > acts.len() || ts.is_empty() || ts.len() > 4 {
+        return None;
+    }
+    let mut tis: [Option<&TensorInfo>; 4] = [None; 4];
+    for (t, x) in tis.iter_mut().zip(ts.iter()) {
+        *t = Some(*x);
+    }
+    q8_prefill_plan_inner(&tis[..ts.len()], acts, nb)
+}
+
+fn q8_prefill_plan_inner(ts: &[Option<&TensorInfo>], acts: &[QuantAct], nb: usize) -> Option<bool> {
+    if ts.iter().any(|t| t.is_none()) || !acts[..nb].iter().all(|a| a.prompt) {
         return None;
     }
     let mk = MatKernels::get();
@@ -167,7 +182,7 @@ pub fn q8_prefill_plan(lins: &[&Linear], acts: &[QuantAct], nb: usize) -> Option
             act_ptq1,
         );
     }
-    let paths = &paths[..lins.len()];
+    let paths = &paths[..ts.len()];
     // All rows are prompt rows here, so every job's `q8_off` is live and `fast_row`
     // is true — exactly `matmul_block`'s state for this one block.
     let fast_row = true;

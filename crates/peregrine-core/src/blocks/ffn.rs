@@ -348,3 +348,288 @@ pub fn geglu_rows_q8_prefill(
         stats.barriers += 1;
     }
 }
+
+/// The gate-less GELU expert activation with the down projection's 8-bit form
+/// interleaved in the same join (X05 c). The activation applies `gelu_tanh` to
+/// `up` in place, as `moe::gelu_rows` does; the fill rule is otherwise
+/// [`swiglu_rows_q8_prefill`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn gelu_rows_q8_prefill(
+    n_ff: usize,
+    up: &mut [f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        up,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |_b, a, g| {
+            debug_assert_eq!(g.len(), n_ff);
+            for v in g.iter_mut() {
+                *v = crate::vmath::gelu_tanh(*v);
+            }
+            a.fill(g);
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+/// [`swiglu_oai_rows`] with the down projection's 8-bit form interleaved in the
+/// same join (X05 c). gpt-oss's experts use this activation; the fill rule is
+/// [`swiglu_rows_q8_prefill`]'s.
+#[allow(clippy::too_many_arguments)]
+pub fn swiglu_oai_rows_q8_prefill(
+    n_ff: usize,
+    hb: &mut [f32],
+    up: &[f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    alpha: f32,
+    limit: f32,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let f = n_ff;
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        hb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |b, a, g| {
+            crate::vmath::swiglu_oai(g, &up[b * f..(b + 1) * f], alpha, limit);
+            a.fill(g);
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::Pool;
+    use peregrine_kernels::kq::{fill_group_q8_only, ACT_GROUP};
+
+    /// The engine's padded Q5_0 form keeps `ceil(n/256)` super-blocks per
+    /// activation. `fill` alone cannot build that layout with the fast-prompt
+    /// option off, so mirror the zero padding; both paths below use it.
+    fn fill_act(a: &mut QuantAct, x: &[f32], padded: bool) {
+        a.fill(x);
+        if padded {
+            let n_sb = x.len().div_ceil(256);
+            a.qk.resize(n_sb * 256, 0);
+            a.dk.resize(n_sb, 0.0);
+            a.bsums.resize(n_sb * 16, 0);
+        }
+    }
+
+    fn bits(xs: &[f32]) -> Vec<u32> {
+        xs.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// `gelu_rows_q8_prefill` is the plain GELU activation + quantise + `fill_form`
+    /// bit for bit: the `up` output, every activation code and scale, and every
+    /// interleaved code, scale and sum must agree to the last bit (X05 c).
+    #[test]
+    fn gelu_rows_q8_prefill_is_bit_identical() {
+        // A padded Q5_0 form makes `QuantAct::fill` build the per-256 layout the
+        // interleaver reads; the engine notes this at load (X01).
+        peregrine_kernels::kq8::note_padded_q5_form();
+        let mut seed = 0x5eed_1234_5678_9abcu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [256usize, 896] {
+            let padded = !n.is_multiple_of(256);
+            for nb in [1usize, 3, 4, 5, 16] {
+                let up: Vec<f32> = (0..nb * n)
+                    .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
+                    .collect();
+                let mut acts_ref: Vec<QuantAct> =
+                    (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                let mut up_ref = up.clone();
+                for b in 0..nb {
+                    let row = &mut up_ref[b * n..(b + 1) * n];
+                    for v in row.iter_mut() {
+                        *v = crate::vmath::gelu_tanh(*v);
+                    }
+                    fill_act(&mut acts_ref[b], row, padded);
+                }
+                for threads in [1usize, 4] {
+                    let pool = Pool::new(threads);
+                    let mut up_fused = up.clone();
+                    let mut acts_fused: Vec<QuantAct> =
+                        (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                    let mut kq = peregrine_kernels::kq::KqActs::default();
+                    gelu_rows_q8_prefill(
+                        n,
+                        &mut up_fused,
+                        &mut acts_fused,
+                        &mut kq,
+                        n,
+                        padded,
+                        nb,
+                        &pool,
+                        &mut StepStats::default(),
+                    );
+                    assert_eq!(
+                        bits(&up_fused),
+                        bits(&up_ref),
+                        "n {n} nb {nb} t {threads}: gelu output"
+                    );
+                    for b in 0..nb {
+                        assert_eq!(acts_fused[b].q, acts_ref[b].q, "row {b}: codes");
+                        assert_eq!(
+                            bits(&acts_fused[b].d),
+                            bits(&acts_ref[b].d),
+                            "row {b}: scales"
+                        );
+                        assert_eq!(acts_fused[b].qk, acts_ref[b].qk, "row {b}: 256 codes");
+                        assert_eq!(
+                            bits(&acts_fused[b].dk),
+                            bits(&acts_ref[b].dk),
+                            "row {b}: 256 scales"
+                        );
+                    }
+                    // The group-local interleave is the same function the
+                    // separate fill uses, group for group.
+                    let n_sb = kq.n_sb;
+                    let mut kq_ref = peregrine_kernels::kq::KqActs::default();
+                    kq_ref.size_for_q8_only(&acts_ref[..nb], padded);
+                    for g in 0..nb.div_ceil(ACT_GROUP) {
+                        fill_group_q8_only(
+                            &mut kq_ref.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                            &mut kq_ref.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                            &mut kq_ref.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                            &acts_ref[..nb],
+                            g,
+                            n_sb,
+                        );
+                    }
+                    assert_eq!(kq.q, kq_ref.q, "n {n} nb {nb}: interleaved codes");
+                    assert_eq!(
+                        bits(&kq.d),
+                        bits(&kq_ref.d),
+                        "n {n} nb {nb}: interleaved scales"
+                    );
+                    assert_eq!(kq.sum256, kq_ref.sum256, "n {n} nb {nb}: interleaved sums");
+                }
+            }
+        }
+    }
+
+    /// The same for gpt-oss's `swiglu_oai` experts (X05 c).
+    #[test]
+    fn swiglu_oai_rows_q8_prefill_is_bit_identical() {
+        peregrine_kernels::kq8::note_padded_q5_form();
+        let (alpha, limit) = (1.702f32, 7.0f32);
+        let mut seed = 0xdead_beef_cafe_1234u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [256usize, 896] {
+            let padded = !n.is_multiple_of(256);
+            for nb in [1usize, 3, 4, 5, 16] {
+                let gate: Vec<f32> = (0..nb * n)
+                    .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
+                    .collect();
+                let up: Vec<f32> = (0..nb * n)
+                    .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
+                    .collect();
+                let mut acts_ref: Vec<QuantAct> =
+                    (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                let mut gate_ref = gate.clone();
+                for b in 0..nb {
+                    let row = &mut gate_ref[b * n..(b + 1) * n];
+                    crate::vmath::swiglu_oai(row, &up[b * n..(b + 1) * n], alpha, limit);
+                    fill_act(&mut acts_ref[b], row, padded);
+                }
+                for threads in [1usize, 4] {
+                    let pool = Pool::new(threads);
+                    let mut gate_fused = gate.clone();
+                    let mut acts_fused: Vec<QuantAct> =
+                        (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                    let mut kq = peregrine_kernels::kq::KqActs::default();
+                    swiglu_oai_rows_q8_prefill(
+                        n,
+                        &mut gate_fused,
+                        &up,
+                        &mut acts_fused,
+                        &mut kq,
+                        n,
+                        padded,
+                        nb,
+                        alpha,
+                        limit,
+                        &pool,
+                        &mut StepStats::default(),
+                    );
+                    assert_eq!(
+                        bits(&gate_fused),
+                        bits(&gate_ref),
+                        "n {n} nb {nb} t {threads}: swiglu_oai output"
+                    );
+                    for b in 0..nb {
+                        assert_eq!(acts_fused[b].q, acts_ref[b].q, "row {b}: codes");
+                        assert_eq!(
+                            bits(&acts_fused[b].d),
+                            bits(&acts_ref[b].d),
+                            "row {b}: scales"
+                        );
+                    }
+                    let n_sb = kq.n_sb;
+                    let mut kq_ref = peregrine_kernels::kq::KqActs::default();
+                    kq_ref.size_for_q8_only(&acts_ref[..nb], padded);
+                    for g in 0..nb.div_ceil(ACT_GROUP) {
+                        fill_group_q8_only(
+                            &mut kq_ref.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                            &mut kq_ref.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                            &mut kq_ref.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                            &acts_ref[..nb],
+                            g,
+                            n_sb,
+                        );
+                    }
+                    assert_eq!(kq.q, kq_ref.q, "n {n} nb {nb}: interleaved codes");
+                    assert_eq!(
+                        bits(&kq.d),
+                        bits(&kq_ref.d),
+                        "n {n} nb {nb}: interleaved scales"
+                    );
+                    assert_eq!(kq.sum256, kq_ref.sum256, "n {n} nb {nb}: interleaved sums");
+                }
+            }
+        }
+    }
+}

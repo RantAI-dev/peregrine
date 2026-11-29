@@ -17,8 +17,12 @@
 //! Roadmap S2.5: the `qwen3moe` family (step 3) and the `gpt-oss` family (step 5) are its
 //! callers.
 
-use crate::blocks::ffn::{swiglu_oai_rows, swiglu_rows};
-use crate::blocks::linear::{matmul_group, MatJob};
+use crate::blocks::ffn::{
+    gelu_rows_q8_prefill, swiglu_oai_rows, swiglu_oai_rows_q8_prefill, swiglu_rows,
+    swiglu_rows_q8_prefill,
+};
+use crate::blocks::linear::{matmul_group, matmul_group_kq_ready, q8_prefill_plan_tensors, MatJob};
+use crate::blocks::norm::quant_rows_q8_prefill;
 use crate::blocks::par::{for_row_chunks_2, row_sched, OutPtr};
 use crate::gguf::TensorInfo;
 use crate::model::{StepStats, Weights};
@@ -538,8 +542,27 @@ pub fn moe_ffn(
     );
 
     // 1. the router. The rows are quantised once, as they are for every other matmul.
-    for b in 0..nb {
-        scratch.acts[b].fill(&x[b * d_model..(b + 1) * d_model]);
+    // A fast-prompt pass whose router has a resident 8-bit form folds that form's
+    // fill into this quantise pass (X05 c), exactly as the dense layers do. The
+    // fused driver needs a mutable float scratch; `gathered` is free until the
+    // expert loop below, so it serves as the read-through copy of `x` here.
+    let router_plan = q8_prefill_plan_tensors(&[mw.router], &scratch.acts[..nb], nb);
+    if let Some(padded) = router_plan {
+        scratch.gathered[..nb * d_model].copy_from_slice(&x[..nb * d_model]);
+        quant_rows_q8_prefill(
+            &mut scratch.gathered[..nb * d_model],
+            &mut scratch.acts,
+            &mut scratch.kq,
+            d_model,
+            padded,
+            nb,
+            pool,
+            st,
+        );
+    } else {
+        for b in 0..nb {
+            scratch.acts[b].fill(&x[b * d_model..(b + 1) * d_model]);
+        }
     }
     {
         let jobs = [MatJob {
@@ -547,7 +570,11 @@ pub fn moe_ffn(
             out: OutPtr::new(&mut scratch.router),
             rows: None,
         }];
-        matmul_group(w, &jobs, &scratch.acts[..nb], nb, pool, st, &mut scratch.kq);
+        if router_plan.is_some() {
+            matmul_group_kq_ready(w, &jobs, &scratch.acts[..nb], nb, pool, st, &mut scratch.kq);
+        } else {
+            matmul_group(w, &jobs, &scratch.acts[..nb], nb, pool, st, &mut scratch.kq);
+        }
     }
 
     // 1b. the router's bias, one value per expert (`src/llama-graph.cpp:2271`).
@@ -620,18 +647,43 @@ pub fn moe_ffn(
             scratch.gathered[j * d_model..(j + 1) * d_model]
                 .copy_from_slice(&x[b * d_model..(b + 1) * d_model]);
         }
-        for j in 0..g {
-            scratch.acts[j].fill(&scratch.gathered[j * d_model..(j + 1) * d_model]);
+        // The gate and up projections share one activation. A fast-prompt group
+        // whose matrices have a resident 8-bit form folds the fill into this
+        // quantise pass (X05 c), as the dense layers do.
+        let gu_plan = if mw.gate.is_empty() {
+            q8_prefill_plan_tensors(&[&mw.up[e]], &scratch.acts[..g], g)
+        } else {
+            q8_prefill_plan_tensors(&[&mw.gate[e], &mw.up[e]], &scratch.acts[..g], g)
+        };
+        if let Some(padded) = gu_plan {
+            quant_rows_q8_prefill(
+                &mut scratch.gathered[..g * d_model],
+                &mut scratch.acts,
+                &mut scratch.kq,
+                d_model,
+                padded,
+                g,
+                pool,
+                st,
+            );
+        } else {
+            for j in 0..g {
+                scratch.acts[j].fill(&scratch.gathered[j * d_model..(j + 1) * d_model]);
+            }
         }
-        // The gate and up projections, sharing one activation. A GELU expert has no
-        // gate: one matrix per expert, and the activation applies to its output.
+        // A GELU expert has no gate: one matrix per expert, and the activation
+        // applies to its output.
         if mw.gate.is_empty() {
             let jobs = [MatJob {
                 w: &mw.up[e],
                 out: OutPtr::new(&mut scratch.up),
                 rows: None,
             }];
-            matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            if gu_plan.is_some() {
+                matmul_group_kq_ready(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            } else {
+                matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            }
         } else {
             let jobs = [
                 MatJob {
@@ -645,7 +697,11 @@ pub fn moe_ffn(
                     rows: None,
                 },
             ];
-            matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            if gu_plan.is_some() {
+                matmul_group_kq_ready(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            } else {
+                matmul_group(w, &jobs, &scratch.acts[..g], g, pool, st, &mut scratch.kq);
+            }
         }
         // The experts' biases on the gate and the up projections
         // (`src/llama-graph.cpp:2441-2444, 2457-2460`): the bias of the expert the
@@ -671,35 +727,90 @@ pub fn moe_ffn(
         }
         // The activation: SwiGLU, the plain GELU, or OpenAI's `swiglu_oai`. The gate
         // (or the up output, for GELU) is taken in place, as the dense block does it.
+        // A fast-prompt group whose down matrix has a resident 8-bit form folds
+        // that form's fill into the activation's own join (X05 c).
+        let down_plan = q8_prefill_plan_tensors(&[&mw.down[e]], &scratch.acts_ffn[..g], g);
         match mw.act {
-            MoeAct::SwiGLU => swiglu_rows(
-                n_ff,
-                &mut scratch.gate[..g * n_ff],
-                &scratch.up[..g * n_ff],
-                &mut scratch.acts_ffn[..g],
-                g,
-                pool,
-                st,
-            ),
-            MoeAct::Gelu => gelu_rows(
-                n_ff,
-                &mut scratch.up[..g * n_ff],
-                &mut scratch.acts_ffn[..g],
-                g,
-                pool,
-                st,
-            ),
-            MoeAct::SwiGLUOai { alpha, limit } => swiglu_oai_rows(
-                n_ff,
-                &mut scratch.gate[..g * n_ff],
-                &scratch.up[..g * n_ff],
-                &mut scratch.acts_ffn[..g],
-                g,
-                alpha,
-                limit,
-                pool,
-                st,
-            ),
+            MoeAct::SwiGLU => {
+                if let Some(padded) = down_plan {
+                    swiglu_rows_q8_prefill(
+                        n_ff,
+                        &mut scratch.gate[..g * n_ff],
+                        &scratch.up[..g * n_ff],
+                        &mut scratch.acts_ffn,
+                        &mut scratch.kq,
+                        n_ff,
+                        padded,
+                        g,
+                        pool,
+                        st,
+                    );
+                } else {
+                    swiglu_rows(
+                        n_ff,
+                        &mut scratch.gate[..g * n_ff],
+                        &scratch.up[..g * n_ff],
+                        &mut scratch.acts_ffn[..g],
+                        g,
+                        pool,
+                        st,
+                    );
+                }
+            }
+            MoeAct::Gelu => {
+                if let Some(padded) = down_plan {
+                    gelu_rows_q8_prefill(
+                        n_ff,
+                        &mut scratch.up[..g * n_ff],
+                        &mut scratch.acts_ffn,
+                        &mut scratch.kq,
+                        n_ff,
+                        padded,
+                        g,
+                        pool,
+                        st,
+                    );
+                } else {
+                    gelu_rows(
+                        n_ff,
+                        &mut scratch.up[..g * n_ff],
+                        &mut scratch.acts_ffn[..g],
+                        g,
+                        pool,
+                        st,
+                    );
+                }
+            }
+            MoeAct::SwiGLUOai { alpha, limit } => {
+                if let Some(padded) = down_plan {
+                    swiglu_oai_rows_q8_prefill(
+                        n_ff,
+                        &mut scratch.gate[..g * n_ff],
+                        &scratch.up[..g * n_ff],
+                        &mut scratch.acts_ffn,
+                        &mut scratch.kq,
+                        n_ff,
+                        padded,
+                        g,
+                        alpha,
+                        limit,
+                        pool,
+                        st,
+                    );
+                } else {
+                    swiglu_oai_rows(
+                        n_ff,
+                        &mut scratch.gate[..g * n_ff],
+                        &scratch.up[..g * n_ff],
+                        &mut scratch.acts_ffn[..g],
+                        g,
+                        alpha,
+                        limit,
+                        pool,
+                        st,
+                    );
+                }
+            }
         }
         // The down projection.
         {
@@ -708,15 +819,27 @@ pub fn moe_ffn(
                 out: OutPtr::new(&mut scratch.down),
                 rows: None,
             }];
-            matmul_group(
-                w,
-                &jobs,
-                &scratch.acts_ffn[..g],
-                g,
-                pool,
-                st,
-                &mut scratch.kq,
-            );
+            if down_plan.is_some() {
+                matmul_group_kq_ready(
+                    w,
+                    &jobs,
+                    &scratch.acts_ffn[..g],
+                    g,
+                    pool,
+                    st,
+                    &mut scratch.kq,
+                );
+            } else {
+                matmul_group(
+                    w,
+                    &jobs,
+                    &scratch.acts_ffn[..g],
+                    g,
+                    pool,
+                    st,
+                    &mut scratch.kq,
+                );
+            }
         }
         // The down projection's bias (`src/llama-graph.cpp:2573-2576`).
         if let Some(bias) = mw.expert_bias {

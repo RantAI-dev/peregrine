@@ -12,11 +12,15 @@
 //! prepares the matmul input the same way, minus the rotation — [`fill_rows`] and [`fill_rows_pre`] are that
 //! path, and they quantise the row as it is.
 
-use crate::blocks::par::{for_row_chunks, for_row_chunks_2, for_row_chunks_3, Sched};
+use crate::blocks::par::{
+    for_q8_prefill_groups, for_row_chunks, for_row_chunks_2, for_row_chunks_3, row_sched_group4,
+    Sched,
+};
 use crate::hadamard::{fwht, mul_signs};
 use crate::model::StepStats;
 use crate::pool::Pool;
 use crate::quant::QuantAct;
+use peregrine_kernels::kq::KqActs;
 
 /// A per-row step fused into a rotation's pass: `(row index, row)`.
 pub type RowPrep<'a> = dyn Fn(usize, &mut [f32]) + Sync + 'a;
@@ -255,6 +259,47 @@ pub fn fill_rows_pre(
                 }
                 a_chunk[i].fill(x_row);
             }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+/// [`fill_rows_pre`] with the next matmul group's 8-bit form interleaved in the
+/// same join (X05 c). A plain Qwen 3.5 file's custom per-row prep — the Gated
+/// DeltaNet gated norm, the attention gate, the feed-forward's SwiGLU — runs
+/// here exactly as it does in `fill_rows_pre`; only the form's fill is folded in.
+/// A rotated file must not call this: its input is prepared in the Hadamard
+/// basis by [`Rotation::rotate_rows_pre`].
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rows_pre_q8_prefill(
+    acts: &mut [QuantAct],
+    kq: &mut KqActs,
+    src: &mut [f32],
+    w: usize,
+    nb: usize,
+    padded: bool,
+    pre: Option<&RowPrep>,
+    parallel: bool,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        src,
+        nb,
+        w,
+        padded,
+        row_sched_group4(nb, pool.width()),
+        |b, a, row| {
+            if let Some(f) = pre {
+                f(b, row);
+            }
+            a.fill(row);
         },
     );
     if parallel {

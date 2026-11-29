@@ -138,6 +138,18 @@ impl Qwen35 {
         })
     }
 
+    /// The fused quantise + q8 fill plan for one matmul group of a *plain* file
+    /// (X05 c). A rotated Bonsai file prepares its inputs in the Hadamard basis
+    /// and must keep that path; a LittleBit matrix has no dense tensor to read a
+    /// form from, so `q8_prefill_plan_tensors` refuses it on its own.
+    #[inline]
+    fn plain_plan(&self, ts: &[&TensorInfo], acts: &[QuantAct], nb: usize) -> Option<bool> {
+        if self.rot.is_some() {
+            return None;
+        }
+        blocks::linear::q8_prefill_plan_tensors(ts, acts, nb)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotate_rows(
         &self,
@@ -215,6 +227,37 @@ impl Qwen35 {
         stats: &mut StepStats,
         kq: &mut peregrine_kernels::kq::KqActs,
     ) {
+        self.mm_with(w, jobs, acts, nb, pool, stats, kq, false);
+    }
+
+    /// [`mm`] when the quantise pass already built the interleaved activation
+    /// (X05 c): the matmul skips its own `fill_form` join.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mm_kq_ready(
+        &self,
+        w: &Weights,
+        jobs: &[(&TensorInfo, Disjoint<'_, f32>)],
+        acts: &[QuantAct],
+        nb: usize,
+        pool: &Pool,
+        stats: &mut StepStats,
+        kq: &mut peregrine_kernels::kq::KqActs,
+    ) {
+        self.mm_with(w, jobs, acts, nb, pool, stats, kq, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mm_with(
+        &self,
+        w: &Weights,
+        jobs: &[(&TensorInfo, Disjoint<'_, f32>)],
+        acts: &[QuantAct],
+        nb: usize,
+        pool: &Pool,
+        stats: &mut StepStats,
+        kq: &mut peregrine_kernels::kq::KqActs,
+        kq_ready: bool,
+    ) {
         assert!(!jobs.is_empty() && jobs.len() <= 4);
         let mj: [MatJob; 4] = std::array::from_fn(|i| {
             let (wi, o) = jobs[i.min(jobs.len() - 1)];
@@ -225,7 +268,7 @@ impl Qwen35 {
             }
         });
         let mj = &mj[..jobs.len()];
-        self.mm_jobs(w, mj, acts, nb, pool, stats, kq);
+        self.mm_jobs(w, mj, acts, nb, pool, stats, kq, kq_ready);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,10 +281,15 @@ impl Qwen35 {
         pool: &Pool,
         stats: &mut StepStats,
         kq: &mut peregrine_kernels::kq::KqActs,
+        kq_ready: bool,
     ) {
         let _t = Tick::new(3);
         let t0 = prof_on().then(Instant::now);
-        blocks::linear::matmul_group(w, mj, acts, nb, pool, stats, kq);
+        if kq_ready {
+            blocks::linear::matmul_group_kq_ready(w, mj, acts, nb, pool, stats, kq);
+        } else {
+            blocks::linear::matmul_group(w, mj, acts, nb, pool, stats, kq);
+        }
         if let Some(t0) = t0 {
             let bytes: u64 = mj.iter().map(|j| j.w.bytes()).sum();
             let k = if bytes < 8 << 20 {
@@ -347,7 +395,35 @@ impl Qwen35 {
 
         for l in &self.layers {
             // ---- mixer ----
-            {
+            // The norm feeds either the GDN or the attention Q/K/V group. On a
+            // plain file with a resident 8-bit form, fold that group's fill into
+            // this norm's join (X05 c); a rotated file keeps its own path.
+            let mixer_plan = match &l.mix {
+                Mixer::Gdn { qkv, gate, .. } => self.plain_plan(&[qkv, gate], &acts[..nb], nb),
+                Mixer::Attn {
+                    q: mq,
+                    k: mk,
+                    v: mv,
+                    ..
+                } => self.plain_plan(&[mq, mk, mv], &acts[..nb], nb),
+            };
+            if let Some(padded) = mixer_plan {
+                blocks::norm::norm_rows_q8_prefill(
+                    w,
+                    &l.attn_norm,
+                    d,
+                    c.eps,
+                    &x[..],
+                    &mut xb[..],
+                    &mut acts[..],
+                    kq,
+                    d,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+            } else {
                 let nw: &TensorInfo = &l.attn_norm;
                 let pre = |b: usize, row: &mut [f32]| {
                     blocks::norm::rmsnorm_into(w, nw, c.eps, &x[b * d..(b + 1) * d], row)
@@ -367,24 +443,40 @@ impl Qwen35 {
                     out,
                     idx,
                 } => {
-                    self.mm(
-                        w,
-                        &[
-                            (qkv, Disjoint::new(&mut hs.big)),
-                            (gate, Disjoint::new(&mut hs.z)),
-                        ],
-                        &acts[..nb],
-                        nb,
-                        pool,
-                        stats,
-                        kq,
-                    );
+                    if mixer_plan.is_some() {
+                        self.mm_kq_ready(
+                            w,
+                            &[
+                                (qkv, Disjoint::new(&mut hs.big)),
+                                (gate, Disjoint::new(&mut hs.z)),
+                            ],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    } else {
+                        self.mm(
+                            w,
+                            &[
+                                (qkv, Disjoint::new(&mut hs.big)),
+                                (gate, Disjoint::new(&mut hs.z)),
+                            ],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    }
                     restride(&mut hs.big, hc.conv_dim(), hs.big_w, nb);
                     restride(&mut hs.z, hc.value_dim(), hs.z_w, nb);
                     self.gdn(
                         c, hs, xb, caches, ab, conv, dt_bias, a, *idx, positions, nb, pool, stats,
                     );
                     let vd = hc.value_dim();
+                    let out_plan = self.plain_plan(&[out], &acts[..nb], nb);
                     let mut o = std::mem::take(&mut hs.o);
                     let z = std::mem::take(&mut hs.z);
                     {
@@ -400,29 +492,56 @@ impl Qwen35 {
                                 c.eps,
                             )
                         };
-                        self.rotate_rows_pre(
-                            hs,
-                            acts,
-                            &mut o,
-                            vd,
-                            nb,
-                            self.v_grouped,
-                            Some(&pre),
-                            pool,
-                            stats,
-                        );
+                        if let Some(padded) = out_plan {
+                            blocks::rotate::fill_rows_pre_q8_prefill(
+                                &mut acts[..],
+                                kq,
+                                &mut o[..],
+                                vd,
+                                nb,
+                                padded,
+                                Some(&pre),
+                                nb >= ROW_PARALLEL && pool.width() > 1,
+                                pool,
+                                stats,
+                            );
+                        } else {
+                            self.rotate_rows_pre(
+                                hs,
+                                acts,
+                                &mut o,
+                                vd,
+                                nb,
+                                self.v_grouped,
+                                Some(&pre),
+                                pool,
+                                stats,
+                            );
+                        }
                     }
                     hs.o = o;
                     hs.z = z;
-                    self.mm(
-                        w,
-                        &[(out, Disjoint::new(xb2))],
-                        &acts[..nb],
-                        nb,
-                        pool,
-                        stats,
-                        kq,
-                    );
+                    if out_plan.is_some() {
+                        self.mm_kq_ready(
+                            w,
+                            &[(out, Disjoint::new(xb2))],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    } else {
+                        self.mm(
+                            w,
+                            &[(out, Disjoint::new(xb2))],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    }
                 }
                 Mixer::Attn {
                     q: mq,
@@ -434,19 +553,35 @@ impl Qwen35 {
                     idx,
                 } => {
                     let (qd, kvd, hd) = (c.q_dim(), c.kv_dim(), c.head_dim);
-                    self.mm(
-                        w,
-                        &[
-                            (mq, Disjoint::new(&mut hs.big)),
-                            (mk, Disjoint::new(k)),
-                            (mv, Disjoint::new(v)),
-                        ],
-                        &acts[..nb],
-                        nb,
-                        pool,
-                        stats,
-                        kq,
-                    );
+                    if mixer_plan.is_some() {
+                        self.mm_kq_ready(
+                            w,
+                            &[
+                                (mq, Disjoint::new(&mut hs.big)),
+                                (mk, Disjoint::new(k)),
+                                (mv, Disjoint::new(v)),
+                            ],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    } else {
+                        self.mm(
+                            w,
+                            &[
+                                (mq, Disjoint::new(&mut hs.big)),
+                                (mk, Disjoint::new(k)),
+                                (mv, Disjoint::new(v)),
+                            ],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    }
                     let ta = Tick::new(8);
                     {
                         let big: &[f32] = &hs.big;
@@ -552,6 +687,7 @@ impl Qwen35 {
                     }
                     stats.ns_attn += t_attn.elapsed().as_nanos() as u64;
                     drop(ta);
+                    let out_plan = self.plain_plan(&[o], &acts[..nb], nb);
                     {
                         let z = std::mem::take(&mut hs.z);
                         let zw = hs.z_w;
@@ -559,18 +695,55 @@ impl Qwen35 {
                         let pre = |b: usize, row: &mut [f32]| {
                             vmath::mul_sigmoid(row, &zr[b * zw..b * zw + qd])
                         };
-                        self.rotate_rows_pre(hs, acts, xb, qd, nb, false, Some(&pre), pool, stats);
+                        if let Some(padded) = out_plan {
+                            blocks::rotate::fill_rows_pre_q8_prefill(
+                                &mut acts[..],
+                                kq,
+                                &mut xb[..nb * qd],
+                                qd,
+                                nb,
+                                padded,
+                                Some(&pre),
+                                nb >= ROW_PARALLEL && pool.width() > 1,
+                                pool,
+                                stats,
+                            );
+                        } else {
+                            self.rotate_rows_pre(
+                                hs,
+                                acts,
+                                xb,
+                                qd,
+                                nb,
+                                false,
+                                Some(&pre),
+                                pool,
+                                stats,
+                            );
+                        }
                         hs.z = z;
                     }
-                    self.mm(
-                        w,
-                        &[(o, Disjoint::new(xb2))],
-                        &acts[..nb],
-                        nb,
-                        pool,
-                        stats,
-                        kq,
-                    );
+                    if out_plan.is_some() {
+                        self.mm_kq_ready(
+                            w,
+                            &[(o, Disjoint::new(xb2))],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    } else {
+                        self.mm(
+                            w,
+                            &[(o, Disjoint::new(xb2))],
+                            &acts[..nb],
+                            nb,
+                            pool,
+                            stats,
+                            kq,
+                        );
+                    }
                 }
             }
             for i in 0..nb * d {
@@ -578,7 +751,26 @@ impl Qwen35 {
             }
 
             // ---- feed-forward ----
-            {
+            // `post_norm` feeds the gate+up group; fold that group's fill into
+            // the norm's join on a plain fast-prompt pass (X05 c).
+            let gu_plan = self.plain_plan(&[&l.gate, &l.up], &acts[..nb], nb);
+            if let Some(padded) = gu_plan {
+                blocks::norm::norm_rows_q8_prefill(
+                    w,
+                    &l.post_norm,
+                    d,
+                    c.eps,
+                    &x[..],
+                    &mut xb[..],
+                    &mut acts[..],
+                    kq,
+                    d,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+            } else {
                 let nw: &TensorInfo = &l.post_norm;
                 let pre = |b: usize, row: &mut [f32]| {
                     blocks::norm::rmsnorm_into(w, nw, c.eps, &x[b * d..(b + 1) * d], row)
@@ -586,17 +778,45 @@ impl Qwen35 {
                 self.rotate_rows_pre(hs, acts, xb, d, nb, false, Some(&pre), pool, stats);
                 stats.bytes_weights += l.post_norm.bytes();
             }
-            self.mm(
-                w,
-                &[(&l.gate, Disjoint::new(hb)), (&l.up, Disjoint::new(hb2))],
-                &acts[..nb],
-                nb,
-                pool,
-                stats,
-                kq,
-            );
+            if gu_plan.is_some() {
+                self.mm_kq_ready(
+                    w,
+                    &[(&l.gate, Disjoint::new(hb)), (&l.up, Disjoint::new(hb2))],
+                    &acts[..nb],
+                    nb,
+                    pool,
+                    stats,
+                    kq,
+                );
+            } else {
+                self.mm(
+                    w,
+                    &[(&l.gate, Disjoint::new(hb)), (&l.up, Disjoint::new(hb2))],
+                    &acts[..nb],
+                    nb,
+                    pool,
+                    stats,
+                    kq,
+                );
+            }
             let f = c.n_ff;
-            if nb >= ROW_PARALLEL {
+            // The down projection reads the SwiGLU output; fold its form's fill
+            // into the activation's own join on a plain fast-prompt pass (X05 c).
+            let down_plan = self.plain_plan(&[&l.down], &acts[..nb], nb);
+            if let Some(padded) = down_plan {
+                blocks::ffn::swiglu_rows_q8_prefill(
+                    f,
+                    &mut hb[..nb * f],
+                    &hb2[..nb * f],
+                    &mut acts[..],
+                    kq,
+                    f,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+            } else if nb >= ROW_PARALLEL {
                 let up: &[f32] = hb2;
                 let pre = |b: usize, row: &mut [f32]| vmath::swiglu(row, &up[b * f..(b + 1) * f]);
                 self.rotate_rows_pre(hs, acts, hb, f, nb, false, Some(&pre), pool, stats);
@@ -605,13 +825,22 @@ impl Qwen35 {
                 {
                     let total = nb * f;
                     let up: &[f32] = hb2;
+                    // The rows of one SwiGLU are independent. When the pool is
+                    // stealing, claim eight-element chunks from a counter rather
+                    // than hand out equal aligned shares (X05 A); the static
+                    // partition is kept when the option is off.
+                    let sched = if peregrine_core::options::get().dynamic_rows {
+                        blocks::par::Sched::Dynamic(8)
+                    } else {
+                        blocks::par::Sched::StaticAligned(8)
+                    };
                     blocks::par::for_row_chunks(
                         pool,
                         true,
                         &mut hb[..total],
                         1,
                         total,
-                        blocks::par::Sched::StaticAligned(8),
+                        sched,
                         |_wk, range, gs| {
                             vmath::swiglu(gs, &up[range]);
                         },
@@ -623,15 +852,27 @@ impl Qwen35 {
                 self.rotate_rows(hs, acts, &hb_taken, f, nb, false, pool, stats);
                 *hb = hb_taken;
             }
-            self.mm(
-                w,
-                &[(&l.down, Disjoint::new(xb2))],
-                &acts[..nb],
-                nb,
-                pool,
-                stats,
-                kq,
-            );
+            if down_plan.is_some() {
+                self.mm_kq_ready(
+                    w,
+                    &[(&l.down, Disjoint::new(xb2))],
+                    &acts[..nb],
+                    nb,
+                    pool,
+                    stats,
+                    kq,
+                );
+            } else {
+                self.mm(
+                    w,
+                    &[(&l.down, Disjoint::new(xb2))],
+                    &acts[..nb],
+                    nb,
+                    pool,
+                    stats,
+                    kq,
+                );
+            }
             for i in 0..nb * d {
                 x[i] += xb2[i];
             }
