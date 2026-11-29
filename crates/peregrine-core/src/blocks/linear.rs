@@ -7,6 +7,7 @@ use crate::model::{Linear, StepStats, Weights};
 use crate::pool::{share, Pool};
 use crate::quant::{row_bytes, QuantAct};
 use crate::table::{MatKernels, MatPath};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// The rows one repacked k-quant tile holds.
@@ -128,6 +129,72 @@ pub struct LinJob<'a> {
     pub out: OutPtr<'a>,
 }
 
+/// Whether the group that follows a quantise pass can have its interleaved
+/// activation built *inside* that pass (X05 B).
+///
+/// `Some(padded)` says yes and is the padding the fused quantise function must
+/// use. `None` keeps the ordinary `norm_rows`/`swiglu_rows` + `matmul_group`
+/// path. The decision is `matmul_block`'s own one — the same `MatKernels` paths,
+/// the same `kq_exact`, the same `q8_plain`/`q8_pad` — with the extra
+/// preconditions that let the caller know the fill will be one block over all
+/// prompt rows of a single input width. Any disagreement would either leave a
+/// stale `kq` or build a form no kernel reads, so the two share this rule.
+pub fn q8_prefill_plan(lins: &[&Linear], acts: &[QuantAct], nb: usize) -> Option<bool> {
+    if nb == 0 || nb > MAX_BATCH || nb > acts.len() || lins.is_empty() || lins.len() > 4 {
+        return None;
+    }
+    if !acts[..nb].iter().all(|a| a.prompt) {
+        return None;
+    }
+    let mut tis: [Option<&TensorInfo>; 4] = [None; 4];
+    for (t, lin) in tis.iter_mut().zip(lins.iter()) {
+        *t = lin.dense();
+    }
+    let ts = &tis[..lins.len()];
+    if ts.iter().any(|t| t.is_none()) {
+        return None;
+    }
+    let mk = MatKernels::get();
+    let act_ptq1 = acts[0].ptq1;
+    let mut paths = [MatPath::PerRow; 4];
+    for (p, t) in paths.iter_mut().zip(ts.iter()) {
+        let t = t.unwrap();
+        *p = mk.path(
+            panel_fmt(t),
+            t.tile_off.is_some(),
+            t.kq_off.is_some(),
+            t.fp_off.is_some(),
+            act_ptq1,
+        );
+    }
+    let paths = &paths[..lins.len()];
+    // All rows are prompt rows here, so every job's `q8_off` is live and `fast_row`
+    // is true — exactly `matmul_block`'s state for this one block.
+    let fast_row = true;
+    let kq_exact = nb >= 4
+        && ts.iter().zip(paths).any(|(t, &p)| {
+            let t = t.unwrap();
+            p == MatPath::KqTiles
+                && matches!(t.kind, Format::Q4_K | Format::Q5_K | Format::Q6_K)
+                && !(fast_row && t.q8_off.is_some())
+        });
+    let q8_plain = ts
+        .iter()
+        .any(|t| t.unwrap().q8_off.is_some() && (t.unwrap().dims[0] as usize).is_multiple_of(256));
+    let q8_pad = ts
+        .iter()
+        .any(|t| t.unwrap().q8_off.is_some() && !(t.unwrap().dims[0] as usize).is_multiple_of(256));
+    debug_assert!(!(q8_plain && q8_pad));
+    if !(q8_plain || q8_pad) || kq_exact {
+        return None;
+    }
+    let n = ts[0].unwrap().dims[0] as usize;
+    if !ts.iter().all(|t| t.unwrap().dims[0] as usize == n) {
+        return None;
+    }
+    Some(q8_pad)
+}
+
 /// Several matrices that share one activation — Q, K and V; gate and up — in a
 /// single fork–join. Three barriers become one, and the workers run through the
 /// concatenated row space, so the split stays balanced even though K and V have a
@@ -141,6 +208,35 @@ pub fn matmul_group(
     pool: &Pool,
     st: &mut StepStats,
     kq: &mut peregrine_kernels::kq::KqActs,
+) {
+    matmul_group_impl(w, jobs, acts, nb, pool, st, kq, false)
+}
+
+/// [`matmul_group`] when the quantise pass already built the interleaved
+/// activation (X05 B): `matmul_block` skips `fill_form` and its fork–join.
+/// Only valid for the one-block, q8-only case [`q8_prefill_plan`] describes.
+pub fn matmul_group_kq_ready(
+    w: &Weights,
+    jobs: &[MatJob],
+    acts: &[QuantAct],
+    nb: usize,
+    pool: &Pool,
+    st: &mut StepStats,
+    kq: &mut peregrine_kernels::kq::KqActs,
+) {
+    matmul_group_impl(w, jobs, acts, nb, pool, st, kq, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_group_impl(
+    w: &Weights,
+    jobs: &[MatJob],
+    acts: &[QuantAct],
+    nb: usize,
+    pool: &Pool,
+    st: &mut StepStats,
+    kq: &mut peregrine_kernels::kq::KqActs,
+    kq_ready: bool,
 ) {
     assert!(
         !acts.is_empty() && nb <= acts.len(),
@@ -192,7 +288,7 @@ pub fn matmul_group(
         let mut p = b0;
         while p < run_end {
             let n = cap.min(run_end - p);
-            matmul_block(w, jobs, &acts[p..p + n], n, p, pool, st, kq);
+            matmul_block(w, jobs, &acts[p..p + n], n, p, pool, st, kq, kq_ready);
             p += n;
         }
         b0 = run_end;
@@ -224,6 +320,7 @@ fn fill_form(
     sum256: bool,
     padded: bool,
     q8_only: bool,
+    st: &mut StepStats,
 ) {
     use peregrine_kernels::kq::{fill_group, fill_group_q8_only, ACT_GROUP};
     if q8_only {
@@ -263,21 +360,45 @@ fn fill_form(
         }
         return;
     }
+    // Groups are independent. With mixed-speed cores a static share leaves the
+    // fast cores idle at the join, so a worker claims a small run of groups from
+    // a counter instead (X05 A). Who interleaves a group changes no byte of it.
+    let chunk = (groups / (pool.width() * 4)).clamp(1, 4);
+    let dynamic = dynamic_rows();
     if q8_only {
         let q = Disjoint::new(kq.q.as_mut_slice());
         let d = Disjoint::new(kq.d.as_mut_slice());
         let sums = Disjoint::new(kq.sum256.as_mut_slice());
-        pool.run(|wk, nw| {
-            let (g0, g1) = share(groups, wk, nw);
+        let groups_run = |g0: usize, g1: usize| {
             for g in g0..g1 {
                 // SAFETY: the groups of one fill are disjoint in every buffer, and
-                // worker `wk` writes only the groups `[g0, g1)` it was given.
-                let q = unsafe { q.chunk(g * n_sb * 1024, n_sb * 1024) };
-                let d = unsafe { d.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP) };
-                let sums = unsafe { sums.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP) };
+                // this worker writes only the groups it claimed.
+                let (q, d, sums) = unsafe {
+                    (
+                        q.chunk(g * n_sb * 1024, n_sb * 1024),
+                        d.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP),
+                        sums.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP),
+                    )
+                };
                 fill_group_q8_only(q, d, sums, acts, g, n_sb);
             }
-        });
+        };
+        if dynamic {
+            let next = AtomicUsize::new(0);
+            pool.run(|_wk, _nw| loop {
+                let g0 = next.fetch_add(chunk, Ordering::Relaxed);
+                if g0 >= groups {
+                    break;
+                }
+                groups_run(g0, (g0 + chunk).min(groups));
+            });
+        } else {
+            pool.run(|wk, nw| {
+                let (g0, g1) = share(groups, wk, nw);
+                groups_run(g0, g1);
+            });
+        }
+        st.barriers += 1;
         return;
     }
     let q = Disjoint::new(kq.q.as_mut_slice());
@@ -286,12 +407,11 @@ fn fill_form(
     let bs16 = Disjoint::new(kq.bs16.as_mut_slice());
     let bsp = Disjoint::new(kq.bsp.as_mut_slice());
     let sums = Disjoint::new(kq.sum256.as_mut_slice());
-    pool.run(|wk, nw| {
-        let (g0, g1) = share(groups, wk, nw);
+    let groups_run = |g0: usize, g1: usize| {
         for g in g0..g1 {
-            // SAFETY: the groups of one fill are disjoint in every buffer, and worker
-            // `wk` writes only the groups `[g0, g1)` it was given. `sums` is only sized
-            // (and only read) when the 8-bit form asked for the whole-block sums.
+            // SAFETY: the groups of one fill are disjoint in every buffer, and this
+            // worker writes only the groups it claimed. `sums` is only sized (and
+            // only read) when the 8-bit form asked for the whole-block sums.
             let (q, d, bs, bs16, bsp) = unsafe {
                 (
                     q.chunk(g * n_sb * 1024, n_sb * 1024),
@@ -305,7 +425,23 @@ fn fill_form(
                 sum256.then(|| unsafe { sums.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP) });
             fill_group(q, d, bs, bs16, bsp, sums, acts, g, n_sb);
         }
-    });
+    };
+    if dynamic {
+        let next = AtomicUsize::new(0);
+        pool.run(|_wk, _nw| loop {
+            let g0 = next.fetch_add(chunk, Ordering::Relaxed);
+            if g0 >= groups {
+                break;
+            }
+            groups_run(g0, (g0 + chunk).min(groups));
+        });
+    } else {
+        pool.run(|wk, nw| {
+            let (g0, g1) = share(groups, wk, nw);
+            groups_run(g0, g1);
+        });
+    }
+    st.barriers += 1;
 }
 
 /// [`matmul_group`] for one block of at most `MAX_BATCH` activation rows (a fast prompt
@@ -322,6 +458,7 @@ fn matmul_block(
     pool: &Pool,
     st: &mut StepStats,
     kq: &mut peregrine_kernels::kq::KqActs,
+    kq_ready: bool,
 ) {
     assert!(
         nb <= MAX_BATCH,
@@ -389,8 +526,15 @@ fn matmul_block(
         "one activation width cannot be both padded and plain"
     );
     let q8_only = (q8_plain || q8_pad) && !kq_exact;
-    if kq_exact || q8_plain || q8_pad {
-        fill_form(pool, kq, &acts[..nb], q8_plain, q8_pad, q8_only);
+    if kq_ready {
+        // The quantise pass already interleaved this group's four-row groups
+        // into `kq`, on the same rows and with the same `fill_group_q8_only`.
+        debug_assert!(
+            q8_only,
+            "a prefilled kq must belong to a q8-only matmul group"
+        );
+    } else if kq_exact || q8_plain || q8_pad {
+        fill_form(pool, kq, &acts[..nb], q8_plain, q8_pad, q8_only, st);
     }
     // The rows `lo..hi` of the concatenated row space.
     let rows_range = |lo: usize, hi: usize, tmp: &mut [f32; MAX_BATCH]| {
@@ -745,11 +889,11 @@ fn matmul_block(
                 rows_range(lo, hi, &mut tmp);
             });
         } else {
-            let next = std::sync::atomic::AtomicUsize::new(0);
+            let next = AtomicUsize::new(0);
             pool.run(|_wk, _nw| {
                 let mut tmp = [0.0f32; MAX_BATCH];
                 loop {
-                    let lo = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    let lo = next.fetch_add(chunk, Ordering::Relaxed);
                     if lo >= total {
                         break;
                     }
@@ -949,9 +1093,9 @@ fn fp_group(
                 }
             });
         } else {
-            let next = std::sync::atomic::AtomicUsize::new(0);
+            let next = AtomicUsize::new(0);
             pool.run(|_wk, _nw| loop {
-                let u = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let u = next.fetch_add(1, Ordering::Relaxed);
                 if u >= total {
                     break;
                 }
@@ -1269,6 +1413,51 @@ pub fn linear_group(
     st: &mut StepStats,
     kq: &mut peregrine_kernels::kq::KqActs,
 ) {
+    linear_group_impl(
+        w, slb, jobs, acts, xs, xstride, nb, lbx, lbt, pool, st, kq, false,
+    )
+}
+
+/// [`linear_group`] with the dense members' interleaved activation already
+/// built by the fused quantise pass (X05 B).
+#[cfg_attr(not(feature = "littlebit"), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
+pub fn linear_group_kq_ready(
+    w: &Weights,
+    slb: Option<&Slb>,
+    jobs: &[LinJob],
+    acts: &[QuantAct],
+    xs: &[f32],
+    xstride: usize,
+    nb: usize,
+    lbx: SharedBuf<'_>,
+    lbt: SharedBuf<'_>,
+    pool: &Pool,
+    st: &mut StepStats,
+    kq: &mut peregrine_kernels::kq::KqActs,
+) {
+    linear_group_impl(
+        w, slb, jobs, acts, xs, xstride, nb, lbx, lbt, pool, st, kq, true,
+    )
+}
+
+#[cfg_attr(not(feature = "littlebit"), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
+fn linear_group_impl(
+    w: &Weights,
+    slb: Option<&Slb>,
+    jobs: &[LinJob],
+    acts: &[QuantAct],
+    xs: &[f32],
+    xstride: usize,
+    nb: usize,
+    lbx: SharedBuf<'_>,
+    lbt: SharedBuf<'_>,
+    pool: &Pool,
+    st: &mut StepStats,
+    kq: &mut peregrine_kernels::kq::KqActs,
+    kq_ready: bool,
+) {
     debug_assert!(jobs.len() <= 4);
     let mut dense: [Option<MatJob>; 4] = [None; 4];
     #[cfg(feature = "littlebit")]
@@ -1294,7 +1483,11 @@ pub fn linear_group(
     }
     if nd > 0 {
         let dj: [MatJob; 4] = std::array::from_fn(|i| dense[i.min(nd - 1)].unwrap());
-        matmul_group(w, &dj[..nd], acts, nb, pool, st, kq);
+        if kq_ready {
+            matmul_group_kq_ready(w, &dj[..nd], acts, nb, pool, st, kq);
+        } else {
+            matmul_group(w, &dj[..nd], acts, nb, pool, st, kq);
+        }
     }
     #[cfg(feature = "littlebit")]
     if nl > 0 {
@@ -1576,7 +1769,15 @@ mod tests {
             serial.fill_with(&acts, sum256);
             let mut parallel = peregrine_kernels::kq::KqActs::default();
             let pool = Pool::new(4);
-            fill_form(&pool, &mut parallel, &acts, sum256, false, false);
+            fill_form(
+                &pool,
+                &mut parallel,
+                &acts,
+                sum256,
+                false,
+                false,
+                &mut StepStats::default(),
+            );
             assert_eq!(serial.q, parallel.q, "codes, sum256={sum256}");
             assert_eq!(serial.d, parallel.d, "scales, sum256={sum256}");
             assert_eq!(serial.bs, parallel.bs, "run sums, sum256={sum256}");
@@ -1632,10 +1833,149 @@ mod tests {
             }
             let mut parallel = peregrine_kernels::kq::KqActs::default();
             let pool = Pool::new(4);
-            fill_form(&pool, &mut parallel, &acts, false, padded, true);
+            fill_form(
+                &pool,
+                &mut parallel,
+                &acts,
+                false,
+                padded,
+                true,
+                &mut StepStats::default(),
+            );
             assert_eq!(serial.q, parallel.q, "n {n}: codes");
             assert_eq!(serial.d, parallel.d, "n {n}: scales");
             assert_eq!(serial.sum256, parallel.sum256, "n {n}: sums");
         }
+    }
+
+    /// X05: the fused quantise + q8 fill is the separate quantise + `fill_form`
+    /// bit for bit, at every tail shape, width and pool size worth measuring.
+    /// `QuantAct::fill` is the exact arithmetic `norm_rows`, `swiglu_rows` and
+    /// the attention-output quant pass apply after their own row work, so this
+    /// pins the fusion itself; the goldens pin the row work around it.
+    #[test]
+    fn fused_quantise_and_q8_fill_is_bit_identical() {
+        use crate::blocks::par::{for_q8_prefill_groups, row_sched_group4};
+        use peregrine_kernels::kq::{fill_group_q8_only, ACT_GROUP};
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [256usize, 896] {
+            let padded = !n.is_multiple_of(256);
+            for nb in [1usize, 3, 4, 5, 16, 17, 64] {
+                let x: Vec<f32> = (0..nb * n)
+                    .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
+                    .collect();
+                // The engine's padded Q5_0 form keeps `ceil(n/256)` super-blocks
+                // per activation. With the fast-prompt option off this test
+                // process cannot build that layout through `fill`, so mirror its
+                // zero padding explicitly; both paths below use the same helper.
+                let fill_act = |a: &mut QuantAct, x: &[f32]| {
+                    a.fill(x);
+                    if padded {
+                        let n_sb = n.div_ceil(256);
+                        a.qk.resize(n_sb * 256, 0);
+                        a.dk.resize(n_sb, 0.0);
+                        a.bsums.resize(n_sb * 16, 0);
+                    }
+                };
+                let make_acts = || {
+                    let mut a: Vec<QuantAct> =
+                        (0..nb).map(|_| QuantAct::with_capacity(n)).collect();
+                    for b in 0..nb {
+                        fill_act(&mut a[b], &x[b * n..(b + 1) * n]);
+                    }
+                    a
+                };
+                for threads in [1usize, 4, 12] {
+                    let pool = Pool::new(threads);
+
+                    // The ordinary path: quantise every row, join, then fill_form.
+                    let sep = make_acts();
+                    let mut sep_kq = peregrine_kernels::kq::KqActs::default();
+                    fill_form(
+                        &pool,
+                        &mut sep_kq,
+                        &sep[..nb],
+                        false,
+                        padded,
+                        true,
+                        &mut StepStats::default(),
+                    );
+
+                    // The fused path: one join quantises rows and fills groups.
+                    let mut fus = make_acts();
+                    let mut fus_kq = peregrine_kernels::kq::KqActs::default();
+                    let mut out = vec![0.0f32; nb * n];
+                    for_q8_prefill_groups(
+                        &pool,
+                        true,
+                        &mut fus,
+                        &mut fus_kq,
+                        &mut out,
+                        nb,
+                        n,
+                        padded,
+                        row_sched_group4(nb, pool.width()),
+                        |b, a, out| {
+                            out.copy_from_slice(&x[b * n..(b + 1) * n]);
+                            fill_act(a, out);
+                        },
+                    );
+
+                    assert_eq!(sep_kq.q, fus_kq.q, "n {n} nb {nb} t {threads}: codes");
+                    assert_eq!(sep_kq.d, fus_kq.d, "n {n} nb {nb} t {threads}: scales");
+                    assert_eq!(
+                        sep_kq.sum256, fus_kq.sum256,
+                        "n {n} nb {nb} t {threads}: sums"
+                    );
+                    assert_eq!(sep_kq.n_sb, fus_kq.n_sb);
+                    for b in 0..nb {
+                        assert_eq!(sep[b].q, fus[b].q, "row {b}: codes");
+                        assert_eq!(sep[b].d, fus[b].d, "row {b}: scales");
+                        assert_eq!(sep[b].qk, fus[b].qk, "row {b}: 256 codes");
+                        assert_eq!(sep[b].dk, fus[b].dk, "row {b}: 256 scales");
+                        assert_eq!(sep[b].bsums, fus[b].bsums, "row {b}: sums");
+                    }
+                }
+            }
+        }
+
+        // The group-local interleaver used by the fused driver is the same
+        // function the ordinary serial fill uses, group for group.
+        let n = 256usize;
+        let mut acts: Vec<QuantAct> = (0..4).map(|_| QuantAct::with_capacity(n)).collect();
+        let x: Vec<f32> = (0..4 * n).map(|i| i as f32 / 1024.0).collect();
+        for b in 0..4 {
+            acts[b].fill(&x[b * n..(b + 1) * n]);
+        }
+        let n_sb = n / 256;
+        let mut full = peregrine_kernels::kq::KqActs::default();
+        full.size_for_q8_only(&acts, false);
+        fill_group_q8_only(
+            &mut full.q[..n_sb * 1024],
+            &mut full.d[..n_sb * ACT_GROUP],
+            &mut full.sum256[..n_sb * ACT_GROUP],
+            &acts,
+            0,
+            n_sb,
+        );
+        let mut by_rows = peregrine_kernels::kq::KqActs::default();
+        by_rows.size_for_q8_only_dims(4, n, false);
+        peregrine_kernels::kq::fill_group_q8_only_rows(
+            &mut by_rows.q[..n_sb * 1024],
+            &mut by_rows.d[..n_sb * ACT_GROUP],
+            &mut by_rows.sum256[..n_sb * ACT_GROUP],
+            &acts,
+            n_sb,
+        );
+        assert_eq!(full.q, by_rows.q);
+        assert_eq!(full.d, by_rows.d);
+        assert_eq!(full.sum256, by_rows.sum256);
     }
 }

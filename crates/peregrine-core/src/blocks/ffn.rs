@@ -1,6 +1,6 @@
 //! Feed-forward network (SwiGLU) block.
 
-use crate::blocks::par::{for_row_chunks, for_row_chunks_2, Sched};
+use crate::blocks::par::{for_q8_prefill_groups, for_row_chunks, for_row_chunks_2, row_sched};
 use crate::blocks::ROW_PARALLEL;
 use crate::model::StepStats;
 use crate::pool::Pool;
@@ -28,7 +28,7 @@ pub fn swiglu_rows(
             acts,
             1,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |_wk, rows, hb_chunk, acts_chunk| {
                 for (i, b) in rows.enumerate() {
                     let g = &mut hb_chunk[i * f..(i + 1) * f];
@@ -100,7 +100,7 @@ pub fn swiglu_rows(
                     &mut hb[..f],
                     1,
                     f,
-                    Sched::Static,
+                    row_sched(f, pool.width()),
                     |_wk, range, gs| {
                         crate::vmath::swiglu(gs, &up[range]);
                     },
@@ -118,7 +118,7 @@ pub fn swiglu_rows(
             acts,
             1,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |_wk, rows, hb_chunk, acts_chunk| {
                 for (i, b) in rows.enumerate() {
                     let g = &mut hb_chunk[i * f..(i + 1) * f];
@@ -160,7 +160,7 @@ pub fn swiglu_oai_rows(
             acts,
             1,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |_wk, rows, hb_chunk, acts_chunk| {
                 for (i, b) in rows.enumerate() {
                     let g = &mut hb_chunk[i * f..(i + 1) * f];
@@ -179,7 +179,7 @@ pub fn swiglu_oai_rows(
             &mut hb[..f],
             1,
             f,
-            Sched::Static,
+            row_sched(f, pool.width()),
             |_wk, range, gs| {
                 crate::vmath::swiglu_oai(gs, &up[range], alpha, limit);
             },
@@ -195,7 +195,7 @@ pub fn swiglu_oai_rows(
             acts,
             1,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |_wk, rows, hb_chunk, acts_chunk| {
                 for (i, b) in rows.enumerate() {
                     let g = &mut hb_chunk[i * f..(i + 1) * f];
@@ -228,7 +228,7 @@ pub fn geglu_rows(
             acts,
             1,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |_wk, rows, hb_chunk, acts_chunk| {
                 for (i, b) in rows.enumerate() {
                     let g = &mut hb_chunk[i * f..(i + 1) * f];
@@ -245,7 +245,7 @@ pub fn geglu_rows(
             &mut hb[..f],
             1,
             f,
-            Sched::Static,
+            row_sched(f, pool.width()),
             |_wk, range, gs| {
                 crate::vmath::geglu(gs, &up[range]);
             },
@@ -261,7 +261,7 @@ pub fn geglu_rows(
             acts,
             1,
             nb,
-            Sched::Static,
+            row_sched(nb, pool.width()),
             |_wk, rows, hb_chunk, acts_chunk| {
                 for (i, b) in rows.enumerate() {
                     let g = &mut hb_chunk[i * f..(i + 1) * f];
@@ -270,5 +270,43 @@ pub fn geglu_rows(
                 }
             },
         );
+    }
+}
+
+/// [`swiglu_rows`] with the down projection's 8-bit form interleaved inside the
+/// same join (X05 B). Only the group's four just-computed rows are copied, so the
+/// quantised codes are still in L1; the separate `fill_form` join disappears.
+#[allow(clippy::too_many_arguments)]
+pub fn swiglu_rows_q8_prefill(
+    n_ff: usize,
+    hb: &mut [f32],
+    up: &[f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let f = n_ff;
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        hb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |b, a, g| {
+            crate::vmath::swiglu(g, &up[b * f..(b + 1) * f]);
+            a.fill(g);
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
     }
 }

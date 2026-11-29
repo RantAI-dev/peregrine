@@ -1,7 +1,7 @@
 //! Attention scratch and layer computations shared by the model families.
 
 use crate::attn;
-use crate::blocks::par::{for_row_chunks_3, Disjoint, Sched};
+use crate::blocks::par::{for_row_chunks_3, row_sched, Disjoint};
 use crate::blocks::ROW_PARALLEL;
 use crate::kv::{KvCache, KvWriter};
 use crate::model::{Caches, Config, StepStats};
@@ -200,7 +200,7 @@ pub fn prepare_rows_kv(
         v,
         kvd,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, q_chunk, k_chunk, v_chunk| {
             for (i, b) in rows.enumerate() {
                 let q_row = &mut q_chunk[i * qd..(i + 1) * qd];

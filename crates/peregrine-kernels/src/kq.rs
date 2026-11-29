@@ -943,9 +943,30 @@ impl KqActs {
     /// including explicit zeros in the tail lanes of a partial last group, so a
     /// shrink from a wider batch cannot leak stale bytes into this one.
     pub fn size_for_q8_only(&mut self, acts: &[QuantAct], padded: bool) {
-        let (n, n_sb) = Self::layout(acts, padded);
-        let groups = acts.len().div_ceil(ACT_GROUP);
-        self.rows = acts.len();
+        let (n, _) = Self::layout(acts, padded);
+        self.size_for_q8_only_dims(acts.len(), n, padded);
+    }
+
+    /// [`KqActs::size_for_q8_only`] from the dimensions alone, before the
+    /// activations have been quantised (X05). The fused quantise+fill pass sizes
+    /// the three buffers once on the caller and then has each worker write only
+    /// the four-row groups it owns, while those rows are still in L1.
+    ///
+    /// The layout checks that need filled activations are the caller's job here:
+    /// it has already decided `padded` from the matrix width and knows `n`.
+    pub fn size_for_q8_only_dims(&mut self, rows: usize, n: usize, padded: bool) {
+        assert!(rows > 0, "no activation to interleave");
+        let n_sb = if n.is_multiple_of(256) {
+            n / 256
+        } else {
+            assert!(
+                padded,
+                "a k-quant activation is a whole number of super-blocks"
+            );
+            n.div_ceil(256)
+        };
+        let groups = rows.div_ceil(ACT_GROUP);
+        self.rows = rows;
         self.n = n;
         self.n_sb = n_sb;
         self.q.resize(groups * n_sb * 1024, 0);
@@ -1058,36 +1079,70 @@ pub fn fill_group_q8_only(
     g: usize,
     n_sb: usize,
 ) {
+    fill_group_q8_only_with(q, d, sum256, n_sb, |t| {
+        let b = g * ACT_GROUP + t;
+        acts.get(b)
+    });
+}
+
+/// [`fill_group_q8_only`] when `rows` is *only* this group's rows (a partial last
+/// group has fewer than [`ACT_GROUP`]). Used by the fused quantise pass (X05),
+/// whose worker already owns that slice exclusively: it can hand the rows to the
+/// interleaver without forming a shared reference over the whole activation
+/// buffer while other workers are writing their own rows.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_group_q8_only_rows(
+    q: &mut [i8],
+    d: &mut [f32],
+    sum256: &mut [i32],
+    rows: &[QuantAct],
+    n_sb: usize,
+) {
+    fill_group_q8_only_with(q, d, sum256, n_sb, |t| rows.get(t));
+}
+
+/// The one layout definition of the q8-only fill, parameterised by how row `t`
+/// of the group is found. A `None` row is a padded tail lane and is zeroed.
+fn fill_group_q8_only_with<'a>(
+    q: &mut [i8],
+    d: &mut [f32],
+    sum256: &mut [i32],
+    n_sb: usize,
+    mut row: impl FnMut(usize) -> Option<&'a QuantAct>,
+) {
     for sb in 0..n_sb {
         let base = sb * 1024;
         for j in 0..32 {
             let dst = base + j * 32;
             for t in 0..ACT_GROUP {
-                let b = g * ACT_GROUP + t;
                 let at = dst + t * 8;
-                if b >= acts.len() {
-                    q[at..at + 8].fill(0);
-                    continue;
+                match row(t) {
+                    None => q[at..at + 8].fill(0),
+                    // SAFETY: the group's own `qk` slice is read only here; the
+                    // caller owns these rows for the duration of this call.
+                    Some(a) => {
+                        q[at..at + 8].copy_from_slice(&a.qk[sb * 256 + j * 8..sb * 256 + j * 8 + 8])
+                    }
                 }
-                let src = &acts[b].qk[sb * 256 + j * 8..sb * 256 + j * 8 + 8];
-                q[at..at + 8].copy_from_slice(src);
             }
         }
         let dbase = sb * ACT_GROUP;
         for t in 0..ACT_GROUP {
-            let b = g * ACT_GROUP + t;
-            if b >= acts.len() {
-                d[dbase + t] = 0.0;
-                sum256[dbase + t] = 0;
-                continue;
+            match row(t) {
+                None => {
+                    d[dbase + t] = 0.0;
+                    sum256[dbase + t] = 0;
+                }
+                Some(a) => {
+                    d[dbase + t] = a.dk[sb];
+                    let rs = &a.bsums[sb * 16..sb * 16 + 16];
+                    let mut total = 0i32;
+                    for &s in rs {
+                        total += s as i32;
+                    }
+                    sum256[dbase + t] = total;
+                }
             }
-            d[dbase + t] = acts[b].dk[sb];
-            let rs = &acts[b].bsums[sb * 16..sb * 16 + 16];
-            let mut total = 0i32;
-            for &s in rs {
-                total += s as i32;
-            }
-            sum256[dbase + t] = total;
         }
     }
 }

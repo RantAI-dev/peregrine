@@ -11,7 +11,7 @@
 //! family's.
 
 use peregrine_core::blocks::linear::LinJob;
-use peregrine_core::blocks::par::{for_row_chunks, for_row_chunks_2, Disjoint, Sched};
+use peregrine_core::blocks::par::{for_row_chunks, for_row_chunks_2, row_sched, Disjoint};
 use peregrine_core::blocks::ROW_PARALLEL;
 use peregrine_core::gguf::TensorInfo;
 use peregrine_core::model::{Config, Linear, State, StepStats, Weights};
@@ -66,18 +66,43 @@ pub(crate) fn attention_rows(
     stats: &mut StepStats,
 ) {
     // ---- the normed residual ----
-    peregrine_core::blocks::norm::norm_rows(
-        w,
-        &l.attn_norm,
-        cfg.d_model,
-        cfg.eps,
-        &st.x,
-        &mut st.xb,
-        &mut st.acts,
-        nb,
-        pool,
-        stats,
-    );
+    // On a fast-prompt pass whose Q/K/V group only uses the 8-bit form, interleave
+    // each four-row group into `kq` inside this join, while the rows are in L1
+    // (X05). Every other pass keeps the ordinary norm + fill_form sequence.
+    let qkv_plan =
+        peregrine_core::blocks::linear::q8_prefill_plan(&[&l.wq, &l.wk, &l.wv], &st.acts[..nb], nb);
+    let mut qkv_ready = false;
+    if let Some(padded) = qkv_plan {
+        peregrine_core::blocks::norm::norm_rows_q8_prefill(
+            w,
+            &l.attn_norm,
+            cfg.d_model,
+            cfg.eps,
+            &st.x,
+            &mut st.xb,
+            &mut st.acts,
+            &mut st.kq,
+            cfg.d_model,
+            padded,
+            nb,
+            pool,
+            stats,
+        );
+        qkv_ready = true;
+    } else {
+        peregrine_core::blocks::norm::norm_rows(
+            w,
+            &l.attn_norm,
+            cfg.d_model,
+            cfg.eps,
+            &st.x,
+            &mut st.xb,
+            &mut st.acts,
+            nb,
+            pool,
+            stats,
+        );
+    }
     // ---- the queries, keys and values ----
     {
         let lbx = Disjoint::new(&mut st.lb_x);
@@ -99,20 +124,37 @@ pub(crate) fn attention_rows(
             },
         ];
         peregrine_core::prof::time(peregrine_core::prof::Slot::Qkv, || {
-            peregrine_core::blocks::linear::linear_group(
-                w,
-                w.lb(),
-                &jobs,
-                acts,
-                xs,
-                cfg.d_model,
-                nb,
-                lbx,
-                lbt,
-                pool,
-                stats,
-                &mut st.kq,
-            )
+            if qkv_ready {
+                peregrine_core::blocks::linear::linear_group_kq_ready(
+                    w,
+                    w.lb(),
+                    &jobs,
+                    acts,
+                    xs,
+                    cfg.d_model,
+                    nb,
+                    lbx,
+                    lbt,
+                    pool,
+                    stats,
+                    &mut st.kq,
+                )
+            } else {
+                peregrine_core::blocks::linear::linear_group(
+                    w,
+                    w.lb(),
+                    &jobs,
+                    acts,
+                    xs,
+                    cfg.d_model,
+                    nb,
+                    lbx,
+                    lbt,
+                    pool,
+                    stats,
+                    &mut st.kq,
+                )
+            }
         });
     }
     // ---- the biases, the per-head q/k norms and RoPE ----
@@ -189,7 +231,23 @@ pub(crate) fn attention_rows(
     stats.ns_attn += t_attn.elapsed().as_nanos() as u64;
 
     // ---- the attention's output, projected back into the residual ----
-    {
+    // The `wo` group is one matrix, so the same fused quantise + q8 fill applies
+    // (X05). Its plan is read before the mutable borrow of the activations.
+    let wo_plan = peregrine_core::blocks::linear::q8_prefill_plan(&[&l.wo], &st.acts[..nb], nb);
+    let mut wo_ready = false;
+    if let Some(padded) = wo_plan {
+        peregrine_core::blocks::norm::quant_rows_q8_prefill(
+            &mut st.xb,
+            &mut st.acts,
+            &mut st.kq,
+            qd,
+            padded,
+            nb,
+            pool,
+            stats,
+        );
+        wo_ready = true;
+    } else {
         let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
         peregrine_core::prof::time(peregrine_core::prof::Slot::Quant, || {
             for_row_chunks_2(
@@ -200,7 +258,7 @@ pub(crate) fn attention_rows(
                 &mut st.acts,
                 1,
                 nb,
-                Sched::Static,
+                row_sched(nb, pool.width()),
                 |_wk, rows, xb, acts| {
                     for i in 0..rows.len() {
                         acts[i].fill(&xb[i * qd..(i + 1) * qd]);
@@ -221,20 +279,37 @@ pub(crate) fn attention_rows(
             out: Disjoint::new(&mut st.xb2),
         }];
         peregrine_core::prof::time(peregrine_core::prof::Slot::Wo, || {
-            peregrine_core::blocks::linear::linear_group(
-                w,
-                w.lb(),
-                &jobs,
-                acts,
-                &st.xb,
-                qd,
-                nb,
-                lbx,
-                lbt,
-                pool,
-                stats,
-                &mut st.kq,
-            )
+            if wo_ready {
+                peregrine_core::blocks::linear::linear_group_kq_ready(
+                    w,
+                    w.lb(),
+                    &jobs,
+                    acts,
+                    &st.xb,
+                    qd,
+                    nb,
+                    lbx,
+                    lbt,
+                    pool,
+                    stats,
+                    &mut st.kq,
+                )
+            } else {
+                peregrine_core::blocks::linear::linear_group(
+                    w,
+                    w.lb(),
+                    &jobs,
+                    acts,
+                    &st.xb,
+                    qd,
+                    nb,
+                    lbx,
+                    lbt,
+                    pool,
+                    stats,
+                    &mut st.kq,
+                )
+            }
         });
     }
     {
@@ -247,7 +322,7 @@ pub(crate) fn attention_rows(
                 &mut st.x,
                 cfg.d_model,
                 nb,
-                Sched::Static,
+                row_sched(nb, pool.width()),
                 |_wk, rows, xc| {
                     let base = rows.start * cfg.d_model;
                     for (i, x) in xc.iter_mut().enumerate() {
