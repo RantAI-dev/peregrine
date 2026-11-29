@@ -147,16 +147,27 @@ archive, an installer, `upgrade`, the server's lifetime commands, goldens. The d
 
 ## After v0.3.0: what is left
 
-Development stopped at v0.3.0 so the release could carry what was finished. These are the items
-that were open then, with what was measured; each is a step of its own, none blocks using the
-release.
+Development stopped at v0.3.0 so the release could carry what was finished; v0.4.0 carried the next
+wave of measured work. These are the items that were open then, with what was measured now; each is
+a step of its own, none blocks using the release.
+
+**Shipped in v0.4.0**
+
+| Item | Where it stands |
+|---|---|
+| X01/X03 – AVX-512 `--fast-prompt` | Q5_0 joins Q4_K and Q6_K; the fast value mix reads F16 directly and the denominator is pipelined; new `llama-Q5_0-fast.golden`, no existing golden moved (#280) |
+| X04/X05 – fast fills and fusion | parallel zero-allocation `q8_pad` and `size_for_q8_only`/`fill_group_q8_only`, dynamic `par::row_sched` across all nine architectures, fused quant-to-q8 fills and a single-barrier `resid_norm_rows_q8_prefill` (#282, #279) |
+| T01–T03 – MoE and residual norms | quant dedup, `MAX_GROUP_JOBS = 32`, `matmul_decode_multi` at two barriers per decode layer (+12–25 % prefill, +15–23 % decode on AVX2), residual-norm fusion on every family (#279) |
+| T04/T06/T07 – TTFT and speculation | immediate post-prefill prefix checkpointing, forced-token fast-forward (−66.7 % JSON decode steps), DSpark `f16` drafter KV (−50 % RAM, +2.6 % throughput) (#279) |
+| N01–N06 – ADR 0009 / macOS M4 Accelerate | opt-in NPU offload (`peregrine-npu`, `--npu` / `PEREGRINE_NPU`), Apple M4 Accelerate backend (`--features npu-accelerate`) for Llama, Qwen 2, Qwen 3, Gemma 3 and BERT: 1.51–1.58× CPU 8t / 6.2–6.9× CPU 1t; off by default, zero deps in default builds (#281) |
+| DFly2 foundation | `Needs::{target_kv, sparse_indices}`, `DraftContext`, `propose_with_ctx`, deterministic `attn::attend_indexed`, opt-in 3D expert repacking (`FORMAT_VERSION` 2 → 3) (#279) |
 
 **Speed (the default engine and `--fast-prompt`)**
 
 | Item | Where it stands |
 |---|---|
-| S5.4q: `--fast-prompt` attention at long prompts | 4 096 tokens on the AVX-512 desktop: 0.787 (Llama 3.2 1B) and 0.864 (Qwen3 1.7B) of ik_llama.cpp's `-rtr` at twelve threads, 0.895 / 0.883 at one; attention is 41-45 % of the pass, against the fork's f16-key flash attention. Plan: more query rows per pass over a key tile, same bits (S5.4o's report, `docs/design/s5.4-fast-prompt.md` §5o) |
-| `--fast-prompt` at 512 tokens | 0.925 / 0.957 of `-rtr` at twelve threads (S5.4o): the caller's wait (8.9 %) and attention (8.4 %) hold it |
+| S5.4q: `--fast-prompt` attention at long prompts | post-merge v0.4.0 (`30458554`): Llama 3.2 1B at 4096/12 is now **0.993×** ik_llama.cpp's `-rtr` (381.9 against 384.8 tok/s) — parity inside the run's spread; Qwen 2.5 0.5B at 4096/12 is 0.931×. Attention is still the larger share at 4 096 tokens against the fork's f16-key flash attention. Plan: more query rows per pass over a key tile, same bits (S5.4o's report, `docs/design/s5.4-fast-prompt.md` §5o) |
+| `--fast-prompt` at 512 tokens | post-merge v0.4.0: Llama 3.2 1B at 512/12 is **0.942×** `-rtr` (531.4 against 564.1 tok/s), Qwen 2.5 0.5B reaches **1,019.7 tok/s** at 512/12 but is 0.905× `-rtr`; the exact default gained 2.7–6.2 % in the same window |
 | `--fast-prompt` on ARM, Qwen 2.5 0.5B, one thread | 0.55 (512 tokens) and 0.63 (4 096) of ik_llama.cpp: the matmul at 512, int8 attention at 4 096 (S5.4n); every other ARM cell is at or above 1.0 |
 | `--fast-prompt` leaves "Experimental" | needs the owner's accuracy bound (0.0040 proposed), the KL check on thinking prompts, and tool calling measured with the mode on |
 | S5.4p: the padded Q5_0 activation layout per model | `kq8::PADDED_Q5_FORM` is process-wide: once one model builds a Q5_0 form with a short last super-block, every model's activations build the padded layout. It never changes a number (a matrix without a form never reads those codes); it costs other models in the same server a little prompt time |

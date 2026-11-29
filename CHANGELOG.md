@@ -6,6 +6,71 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+This release is about the time to the first token. On AVX-512, `--fast-prompt` now covers Q5_0
+beside Q4_K and Q6_K, mixes fast values directly from F16, fills q8_only and padded activations
+without allocating, schedules every elementwise row loop dynamically, and folds T03's residual add
+into X05's q8 fill behind one barrier on all nine architectures; MoE gets the same residual-norm
+fusion. A prefill's prefix is checkpointed as soon as it finishes, constrained decoding fast-forwards
+forced tokens, DSpark's drafter keeps its KV in F16 for half the RAM, and DFly2 lays the foundation
+for sparse-attention drafting. An opt-in Apple M4 Accelerate offload covers Llama, Qwen 2, Qwen 3,
+Gemma 3 and BERT encoders. The default engine's outputs did not move: one new AVX-512 fast golden
+(`llama-Q5_0-fast.golden`) was added and no existing golden was modified.
+
+### Added
+
+- **Opt-in NPU / hardware offload (ADR 0009, `peregrine-npu`, `PrefillOffload` and
+  `EncoderOffload`, `--npu` / `PEREGRINE_NPU`)** (#281): off by default and with zero dependencies
+  in a default build. The macOS Apple M4 Accelerate backend (`--features npu-accelerate`) covers
+  Llama/Mistral/SmolLM, Qwen 2, Qwen 3, Gemma 3 and BERT encoders. On a synthetic Llama F16
+  `d=1024, 8L` the 512-token prompt runs **2 870 tok/s** (178 ms) — **1.58×** the CPU's eight
+  threads and **6.91×** one — and the 2 048-token prompt **2 172 tok/s** (943 ms) — **1.51× / 6.24×**;
+  cosine similarity against the exact engine is **0.9999999998–1.0000000000** across all five
+  families, with 8/8 identical tokens.
+- **DFly2 sparse-attention drafter foundation** (#279): `Needs::{target_kv, sparse_indices}`,
+  `DraftContext`, `propose_with_ctx` and a deterministic `attn::attend_indexed`.
+- **Opt-in 3D MoE expert repacking into `KqTiles` / `FloatPanels`** (#279), which moves the
+  `packcache` `FORMAT_VERSION` from 2 to 3.
+
+### Changed
+
+- **AVX-512 `--fast-prompt` and cross-architecture prefill fusion (X01, X03, X04, X05, T03)**
+  (#280, #282, #279): Q5_0 joins Q4_K and Q6_K on AVX-512 `--fast-prompt` (new
+  `llama-Q5_0-fast.golden`); the fast value mix reads F16 directly (`mix_f16_zmm`) with a pipelined
+  `denom_zmm`; `q8_pad` fills in parallel with no allocation and `size_for_q8_only` /
+  `fill_group_q8_only` avoid the padded layout where possible; dynamic `par::row_sched` replaces
+  every static elementwise row loop across all nine architectures; quant-to-q8 activation fills are
+  fused across dense, Gemma 3, Qwen 3.5, MoE and encoders; and `resid_norm_rows_q8_prefill` uses a
+  single barrier. Post-merge HX 370 medians (`30458554`, 12t): `--fast-prompt` is **1.31–1.71×**
+  the exact default across all 12 measured cells — Qwen 2.5 0.5B **1 019.7 tok/s** (512/12) and
+  **655.9 tok/s** (4096/12), gemma-3-1b-it **595.3 / 614.9 / 594.5 tok/s** (512 / 2048 / 4096),
+  Llama 3.2 1B **531.4 / 381.9 tok/s** (**1.22× / 1.19×** ik_llama.cpp's defaults and
+  **0.942× / 0.993×** its `-rtr` path, reaching parity at 4096/12), Qwen3 1.7B **364.8 / 254.3
+  tok/s**. The exact default also gained **2.7–6.2 %** (Llama 3.2 1B 342.0 → 356.2, Qwen3 1.7B
+  221.8 → 235.5 at 512/12). The mode still trades accuracy for that speed and stays off by default;
+  three of the four measured cells against `-rtr` remain below 1.0× (0.905–0.942×), with Llama 3.2
+  1B 4096/12 at 0.993×.
+- **MoE and all-architecture residual-norm fusion (T01, T02, T02b, T03)** (#279): MoE input
+  quantization is deduplicated (`QuantAct::copy_from`), `MAX_GROUP_JOBS` widens to 32 and
+  `matmul_decode_multi` fuses all active experts' `gate+up` and `down` on decode, cutting `2k`
+  barriers to **2 per layer** across `qwen3moe`, `gpt-oss` and `nomic-bert-moe` (**+12–25 %**
+  prefill and **+15–23 %** decode on AVX2); `resid_norm_rows`, `resid_norm_rows_nobias` and
+  `resid_layer_norm_rows_fill` are fused across dense, MoE, hybrid and encoder families.
+- **Serving TTFT and speculation (T04, T06, T06b, T07)** (#279): `PrefixStore` checkpoints
+  immediately after `mixed_step` and `prefill_chunk`, so concurrent requests reuse a prefix as soon
+  as its prefill finishes; constrained decoding fast-forwards forced tokens (`TokenMask::single`,
+  `Engine::forced_forward_step`), cutting decode steps on forced JSON boilerplate by **66.7 %**
+  with exact RNG parity; and DSpark's drafter KV moves to F16 (**−50 %** drafter KV RAM) with a
+  vectorized F16C `dequant_row`, pooled `KqTiles` and **+2.6 %** drafter throughput.
+
+### Fixed
+
+- DSpark T06b claim-mode task partitioning (`wk` versus the claimed window index) for deterministic
+  execution under `scalar` and contended pools (#279).
+- Unique per-test temp filenames in `blocks::norm::tests`, so parallel Windows test runs never race
+  on a memory-mapped `.gguf` file (`Os { code: 1224 }`).
+
 ## [0.3.0] - 2026-11-13
 
 The first release with archives and installers for **macOS on Apple Silicon** and **Windows on

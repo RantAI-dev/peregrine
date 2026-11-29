@@ -25,9 +25,12 @@ compared with OpenVINO, ONNX Runtime, fastembed and text-embeddings-inference. W
   llama.cpp fork across x86-64 (AVX-512 and AVX2) and ARM64 (NEON). Upstream llama.cpp cannot load
   `PQ2_0` files, so PrismML's fork is the comparison engine for ternary models.
 
-- **Against ik_llama.cpp, prompt processing is behind.** On the desktop the fork processes prompts about
-  twice as fast (Peregrine at 0.39-0.58×); decode is level (0.89-1.06×) and Peregrine is ahead with 10
-  users (1.05-3.09×). See [Against ik_llama.cpp](#against-ik_llamacpp-desktop-avx-512).
+- **Against ik_llama.cpp, prompt processing is behind — but v0.4.0's `--fast-prompt` nearly closes
+  it.** On the desktop the fork's defaults are about twice as fast as Peregrine's exact engine
+  (Peregrine at 0.39-0.58×); the opt-in fast pass is **1.31–1.71×** Peregrine's exact default and
+  **0.91–0.99×** the fork's `-rtr` path, reaching parity at Llama 3.2 1B 4096/12 (0.993×). Decode is
+  level (0.89-1.06×) and Peregrine is ahead with 10 users (1.05-3.09×). See
+  [Against ik_llama.cpp](#against-ik_llamacpp-desktop-avx-512).
 
 - **Embeddings and decisions: fastest engine in 85 of 104 embedding cells and all nine decision cells on
   the 4-core Ryzen 3**, against llama.cpp, OpenVINO, ONNX Runtime, fastembed and
@@ -165,11 +168,66 @@ The other tables on this page were measured earlier and against llama.cpp only.
 
 ### The opt-in fast prompt mode (`--fast-prompt`, lossy, off by default)
 
-Not the default engine — a separate, opt-in mode, and this table is kept apart from the
-tables above because it trades accuracy for speed. Prompt tokens read their Q4_K and Q6_K
-weights from an 8-bit copy built at load, and on AVX-512 a prompt row's attention is computed in
-the mode's own tiled summation order too (S5.4j); generated rows keep the exact kernels and the
-exact attention on every tier.
+Not the default engine — a separate, opt-in mode, and the tables below are kept apart from the
+tables above because it trades accuracy for speed. Prompt tokens read their Q4_K, Q6_K and Q5_0
+weights on AVX-512 (v0.4.0) from an 8-bit copy built at load, and on AVX-512 a prompt row's
+attention is computed in the mode's own tiled summation order too (S5.4j); generated rows keep the
+exact kernels and the exact attention on every tier.
+
+**v0.4.0, 2026-11-29, commit `30458554` — post-merge AVX-512 sweep.** Desktop (AMD Ryzen AI 9 HX
+370, 12 physical cores), pinned with `taskset -c 0-23` (12 threads) or `taskset -c 0` (1 thread),
+five interleaved rounds per cell, medians, with the 1-minute load recorded beside every run
+(range 0.28–10.89 across the window; every fast-vs-default and ik pairing is same-window). Both
+arms use the same greedy `peregrine bench` command with 32 decode tokens, so each cell reports the
+prompt and the decode pass together:
+
+```sh
+taskset -c 0-23 peregrine bench -m "$MODEL" --prompt-tokens "$N" --tokens 32 --threads "$T" --json
+taskset -c 0-23 peregrine bench -m "$MODEL" --prompt-tokens "$N" --tokens 32 --threads "$T" --json --fast-prompt
+```
+
+| Model | prompt / threads | Default prompt | `--fast-prompt` | fast ÷ default | Default decode | fast decode | load1 med (range) |
+|---|---|---:|---:|---:|---:|---:|---|
+| Llama 3.2 1B | 512 / 12 | 356.2 | **531.4** | **1.492×** | 61.6 | 59.1 | 8.14 (0.28–9.60) |
+| Llama 3.2 1B | 4096 / 12 | 265.3 | **381.9** | **1.440×** | 49.4 | 49.7 | 7.78 (2.08–10.28) |
+| Llama 3.2 1B | 512 / 1 | 53.9 | **78.6** | **1.459×** | 17.6 | 17.2 | 7.66 (4.85–9.67) |
+| Qwen 2.5 0.5B | 512 / 12 | 629.8 | **1,019.7** | **1.619×** | 88.3 | 87.9 | 6.27 (4.26–6.99) |
+| Qwen 2.5 0.5B | 2048 / 12 | 565.3 | **846.8** | **1.498×** | 81.2 | 80.9 | 6.42 (4.88–6.95) |
+| Qwen 2.5 0.5B | 4096 / 12 | 455.1 | **655.9** | **1.441×** | 74.0 | 68.3 | 7.08 (5.17–8.29) |
+| gemma-3-1b-it | 512 / 12 | 348.2 | **595.3** | **1.710×** | 53.1 | 51.4 | 7.84 (5.23–8.39) |
+| gemma-3-1b-it | 2048 / 12 | 366.6 | **614.9** | **1.678×** | 53.5 | 48.5 | 7.29 (5.05–8.59) |
+| gemma-3-1b-it | 4096 / 12 | 360.0 | **594.5** | **1.651×** | 49.7 | 48.7 | 8.03 (6.80–9.63) |
+| Qwen3 1.7B | 512 / 12 | 235.5 | **364.8** | **1.549×** | 39.2 | 37.4 | 8.71 (7.54–10.31) |
+| Qwen3 1.7B | 4096 / 12 | 175.0 | **254.3** | **1.453×** | 27.9 | 27.0 | 9.93 (7.18–10.89) |
+| Qwen3 1.7B | 512 / 1 | 36.0 | **47.1** | **1.310×** | 12.1 | 11.9 | 8.84 (6.90–10.63) |
+
+The exact default also gained **2.7–6.2 %** over v0.3.0 (Llama 3.2 1B 342.0 → 356.2 and Qwen3
+1.7B 221.8 → 235.5 at 512/12), from the dynamic elementwise scheduling and the fused activation
+fills. Decode stays on the exact kernels in both modes (small per-cell differences in the decode
+columns reflect co-tenant load drift across the window).
+
+**Same window, v0.4.0 against ik_llama.cpp (`479074c`), prompt tok/s.** The fork was rebuilt in this
+window at its defaults and at `-rtr`; `peregrine bench` and the fork's `llama-bench` were interleaved
+in the same five rounds with the same pinning:
+
+| Model | prompt / threads | Per. default | Per. fast | ik (defaults) | ik (`-rtr`) | fast ÷ default | fast ÷ ik | fast ÷ ik `-rtr` |
+|---|---|---|---|---|---|---|---|---|
+| Llama 3.2 1B | 512 / 12 | 356.2 | **531.4** | 435.5 | 564.1 | **1.492×** | **1.220×** | 0.942× |
+| Llama 3.2 1B | 4096 / 12 | 265.3 | **381.9** | 321.9 | 384.8 | **1.440×** | **1.186×** | **0.993×** |
+| Qwen 2.5 0.5B | 512 / 12 | 629.8 | **1,019.7** | 1037.3 | 1126.8 | **1.619×** | 0.983× | 0.905× |
+| Qwen 2.5 0.5B | 4096 / 12 | 455.1 | **655.9** | 673.4 | 704.7 | **1.441×** | 0.974× | 0.931× |
+
+**Cells below 1.0, named.** Against `-rtr` (the fork's own fast path) **three of the four cells are
+still behind, at 0.905–0.942×** (Qwen 2.5 0.5B at 512/12 and 4096/12, Llama 3.2 1B at 512/12),
+with Llama 3.2 1B 4096/12 at **0.993×** — parity inside the run's spread. Against the fork's
+defaults **Qwen 2.5 0.5B is at 0.974–0.983×**, just behind, while Llama 3.2 1B is ahead at
+**1.186–1.220×**. The fast mode is ahead of Peregrine's own exact default on all 12 cells
+(1.31–1.71×) and decode is level with ik (0.89–1.06×).
+
+For historical continuity, the v0.3.0 (S5.4o) baseline table is kept immediately below: it is the
+same eight-cell grid measured on the build before v0.4.0, in its own window, so no number in it
+should be compared across windows with the tables above.
+
 2026-11-13 (S5.4o's window), desktop, AVX-512, the whole CPU set pinned (`taskset -c 0-23` for 12
 threads, `taskset -c 0` for 1), five interleaved rounds per 512-token cell, three for the 4096-token
 12-thread cells, three for Llama 3.2 1B at 4096/1 and one for Qwen3 1.7B's (llama.cpp at 4096/1 on
@@ -228,9 +286,10 @@ The other four gate models: 0.0026-0.0171 nats. Task scores (GSM8K/MMLU/HumanEva
 gate models) are not significantly different from the default engine's in any cell (largest
 +7.5 points at n = 80, all McNemar p ≥ 0.15). The mode costs +957 MiB of resident memory and
 0.5-1.7 s of load on the 1B; decode is unchanged (63.1 → 64.5 tok/s after the prompt).
-It stays off by default. These are the AVX-512 numbers, where the mode takes Q4_K and Q6_K;
-which formats take the form is per tier (S5.4f): AVX2 takes Q6_K only (a fast prompt is
-**1.05-1.08×** the exact one on the 1B there, `benchmarks/results/bluefin-2026-11-12-s5.4f/`),
+It stays off by default. These are the AVX-512 numbers, where the mode takes Q4_K, Q6_K and Q5_0
+(v0.4.0); which formats take the form is per tier (S5.4f): AVX2 takes Q6_K only (a fast prompt is
+**1.05-1.08×** the exact one on the 1B there, `benchmarks/results/bluefin-2026-11-12-s5.4f/`, and
+**1.05-1.12×** on v0.4.0's bluefin sweep below),
 aarch64 takes Q4_K and Q6_K, and a tier with no SIMD body takes none, so the option changes
 nothing there.
 
@@ -243,6 +302,43 @@ and a per-weight RMS only **1.39×** smaller (1.048e-4 against 1.458e-4 on the 1
 that rate a per-32 fast prompt mode would be **0.86× the exact engine**, i.e. slower than
 turning the option off. The numbers, side by side:
 [`benchmarks/results/desktop-zen5-2026-11-12-s5.4i/`](../benchmarks/results/desktop-zen5-2026-11-12-s5.4i/README.md).
+
+## v0.4.0 AVX2 (bluefin), MoE, and serving highlights
+
+Post-merge `bluefin` (4C/8T Zen 2, AVX2, `30458554`), medians of three rounds, a 32-token prompt
+and 32 greedy decode tokens, on a loaded host (`load1 ~3.4–5.3`):
+
+| Model | Format | Decode (tok/s) | Prompt (tok/s) | `--fast-prompt` (tok/s) |
+|---|---|---|---|---|
+| Llama 3.2 1B | Q4_K_M | 48.2 | 229.4 | 241.9 |
+| Qwen 2.5 0.5B | Q4_K_M | 94.8 | 396.1 | 445.6 |
+| Qwen3-30B-A3B (`qwen3moe`) | Q2_K | 22.6 | 30.3 | — |
+
+On AVX2 the flag takes Q6_K only and is **1.05–1.12×** the exact prompt pass; decode is unchanged.
+The MoE work (T01+T02) adds **+12–25 % prefill and +15–23 % decode** on Qwen3 MoE Q4_K and
+**+8–11.5 % prefill, +5.6–8.1 % decode** on F16, by deduplicating the input quantisation and fusing
+all active experts' `gate+up` and `down` into two barriers per decode layer instead of `2k`. On the
+speculation and serving path, DSpark's T06+T06b move the drafter KV to `f16` for **−50 % drafter KV
+RAM** and **+2.6 % drafter throughput** (4,222 → 4,360 tok/s), and T07's constrained-decoding
+forced-token fast-forward cuts decode steps on forced JSON boilerplate from 6 to 2 (**−66.7 %**),
+bit-identically. Prefixes are checkpointed immediately after prefill, so concurrent requests reuse
+them without waiting for the whole step to finish. These numbers are this host's; the fork's cells
+in the tables above are a different window and a different machine.
+
+## Apple M4 Accelerate offload (`--features npu-accelerate`, opt-in)
+
+Measured on a MacBook Air M4 (macOS, `npu-accelerate`) on a synthetic Llama F16 model
+(`d=1024, 8L, 16/4 GQA, ff=2816`), with cosine similarity and exact-token agreement against the
+exact CPU engine:
+
+| Prompt | Accelerate offload | CPU (8 threads) | CPU (1 thread) | ÷ 8 threads | ÷ 1 thread | cosine / exact tokens |
+|---|---|---|---|---|---|---|
+| 512 | **2,870 tok/s (178 ms)** | 1,817 tok/s | 415 tok/s | **1.58×** | **6.91×** | 0.999999999872, 8/8 |
+| 2048 | **2,172 tok/s (943 ms)** | 1,439 tok/s | 348 tok/s | **1.51×** | **6.24×** | 0.999999999954, 8/8 |
+
+N06 extends the same Accelerate offload to **Qwen 2, Qwen 3, Gemma 3 and BERT encoders**, all
+verified at cosine **0.9999999998–1.0000000000** with 8/8 identical tokens. The offload is off by
+default (`--npu` / `PEREGRINE_NPU`), and default builds neither compile nor link `peregrine-npu`.
 
 ## Bonsai 2 (ternary) vs PrismML's fork
 
