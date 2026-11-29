@@ -210,25 +210,74 @@ pub fn matmul_group(
 /// S5.4j's estimate of 24 MiB was low by the size of the `down` group's 32
 /// super-blocks), which is worth the one join it costs; below ~256 KiB of interleaved
 /// codes the join costs more than the copy, and the serial fill is kept.
-fn fill_form(pool: &Pool, kq: &mut peregrine_kernels::kq::KqActs, acts: &[QuantAct], sum256: bool) {
-    use peregrine_kernels::kq::{fill_group, ACT_GROUP};
-    kq.size_for(acts, sum256, false);
+///
+/// X04 adds two cases. A padded activation (Qwen's 896-wide rows) used to get a
+/// separate, freshly allocated scratch buffer filled on the calling thread; it now
+/// reuses `kq` and runs on the pool like any other fill. And when only `q8k_gemm`
+/// will read the buffer, `q8_only` sizes and writes just `q`, `d` and `sum256`,
+/// skipping the ~1.8 MiB of `bs`/`bs16`/`bsp` interleaving a layer no longer needs.
+#[allow(clippy::too_many_arguments)]
+fn fill_form(
+    pool: &Pool,
+    kq: &mut peregrine_kernels::kq::KqActs,
+    acts: &[QuantAct],
+    sum256: bool,
+    padded: bool,
+    q8_only: bool,
+) {
+    use peregrine_kernels::kq::{fill_group, fill_group_q8_only, ACT_GROUP};
+    if q8_only {
+        kq.size_for_q8_only(acts, padded);
+    } else {
+        kq.size_for(acts, sum256, padded);
+    }
     let groups = acts.len().div_ceil(ACT_GROUP);
     let n_sb = kq.n_sb;
     if pool.width() < 2 || groups < 2 || groups * n_sb < 256 {
-        for g in 0..groups {
-            fill_group(
-                &mut kq.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
-                &mut kq.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
-                &mut kq.bs[g * n_sb * ACT_GROUP * 8..(g + 1) * n_sb * ACT_GROUP * 8],
-                &mut kq.bs16[g * n_sb * ACT_GROUP * 16..(g + 1) * n_sb * ACT_GROUP * 16],
-                &mut kq.bsp[g * n_sb * ACT_GROUP * 4..(g + 1) * n_sb * ACT_GROUP * 4],
-                sum256.then(|| &mut kq.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP]),
-                acts,
-                g,
-                n_sb,
-            );
+        if q8_only {
+            for g in 0..groups {
+                fill_group_q8_only(
+                    &mut kq.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                    &mut kq.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                    &mut kq.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                    acts,
+                    g,
+                    n_sb,
+                );
+            }
+        } else {
+            for g in 0..groups {
+                fill_group(
+                    &mut kq.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                    &mut kq.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                    &mut kq.bs[g * n_sb * ACT_GROUP * 8..(g + 1) * n_sb * ACT_GROUP * 8],
+                    &mut kq.bs16[g * n_sb * ACT_GROUP * 16..(g + 1) * n_sb * ACT_GROUP * 16],
+                    &mut kq.bsp[g * n_sb * ACT_GROUP * 4..(g + 1) * n_sb * ACT_GROUP * 4],
+                    sum256
+                        .then(|| &mut kq.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP]),
+                    acts,
+                    g,
+                    n_sb,
+                );
+            }
         }
+        return;
+    }
+    if q8_only {
+        let q = Disjoint::new(kq.q.as_mut_slice());
+        let d = Disjoint::new(kq.d.as_mut_slice());
+        let sums = Disjoint::new(kq.sum256.as_mut_slice());
+        pool.run(|wk, nw| {
+            let (g0, g1) = share(groups, wk, nw);
+            for g in g0..g1 {
+                // SAFETY: the groups of one fill are disjoint in every buffer, and
+                // worker `wk` writes only the groups `[g0, g1)` it was given.
+                let q = unsafe { q.chunk(g * n_sb * 1024, n_sb * 1024) };
+                let d = unsafe { d.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP) };
+                let sums = unsafe { sums.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP) };
+                fill_group_q8_only(q, d, sums, acts, g, n_sb);
+            }
+        });
         return;
     }
     let q = Disjoint::new(kq.q.as_mut_slice());
@@ -308,14 +357,25 @@ fn matmul_block(
     // the k-quant tiles need it — the Q5_0 and Q8_0 exact tiles read the per-32
     // layout the activation already has — and its fill requires a whole number of
     // 256-weight super-blocks, which a Q5_0 exact matrix's 896-wide rows are not.
-    let kq_fill = jobs.iter().zip(paths).any(|(j, &p)| {
-        p == MatPath::KqTiles && matches!(j.w.kind, Format::Q4_K | Format::Q5_K | Format::Q6_K)
-    });
+    // An exact k-quant tile kernel is the only consumer of `bs`/`bs16`/`bsp`.
+    // The kernel table still routes a prompt row with a resident form through
+    // `KqTiles`, but that row takes `q8k_gemm`, which reads only `q`/`d`/`sum256`
+    // (the sub-eight tail rows use `mk.row` on the plain activation). So a job
+    // counts as "exact" only when it will actually take the native tile kernel
+    // (X04).
+    let kq_exact = nb >= 4
+        && jobs.iter().zip(paths).any(|(j, &p)| {
+            p == MatPath::KqTiles
+                && matches!(j.w.kind, Format::Q4_K | Format::Q5_K | Format::Q6_K)
+                && !(fast_row && j.w.q8_off.is_some())
+        });
     // The 8-bit form reads the interleaved activation at every width, even one row
     // (S5.4b); the exact k-quant kernels only need it from four rows up. A form
     // matrix whose row stops inside its last 256-weight super-block (Q5_0's
-    // 896-wide rows) needs a padded buffer of its own, so the exact kernels keep
-    // the unpadded one they had (S5.4f).
+    // 896-wide rows) needs the padded layout. Every matrix of one group shares
+    // the activation width, so plain and padded are mutually exclusive, and a
+    // padded group cannot hold a Q4_K/Q5_K/Q6_K matrix (their width is a whole
+    // number of super-blocks). A padded fill therefore always reuses `kq` (X04).
     let q8_plain = acts[0].prompt
         && jobs
             .iter()
@@ -324,12 +384,13 @@ fn matmul_block(
         && jobs
             .iter()
             .any(|j| j.w.q8_off.is_some() && !(j.w.dims[0] as usize).is_multiple_of(256));
-    if (kq_fill && nb >= 4) || q8_plain {
-        fill_form(pool, kq, &acts[..nb], q8_plain);
-    }
-    let mut kq_pad = peregrine_kernels::kq::KqActs::default();
-    if q8_pad {
-        kq_pad.fill_padded(&acts[..nb], true);
+    debug_assert!(
+        !(q8_plain && q8_pad),
+        "one activation width cannot be both padded and plain"
+    );
+    let q8_only = (q8_plain || q8_pad) && !kq_exact;
+    if kq_exact || q8_plain || q8_pad {
+        fill_form(pool, kq, &acts[..nb], q8_plain, q8_pad, q8_only);
     }
     // The rows `lo..hi` of the concatenated row space.
     let rows_range = |lo: usize, hi: usize, tmp: &mut [f32; MAX_BATCH]| {
@@ -430,9 +491,9 @@ fn matmul_block(
                                     &w.q8()[q..q + form_sb * peregrine_kernels::kq8::Q8K_SIZE];
                                 // A row whose width is not a whole number of
                                 // super-blocks reads the padded activation buffer.
-                                let fa: &peregrine_kernels::kq::KqActs =
-                                    if n % 256 == 0 { kq } else { &kq_pad };
-                                mk.q8k_gemm(form, form_sb, fa, nb, out);
+                                // X04: the padded fill now reuses `kq` too, so
+                                // there is no separate scratch buffer to choose.
+                                mk.q8k_gemm(form, form_sb, kq, nb, out);
                             } else {
                                 match j.w.kind {
                                     Format::Q5_0 => {
@@ -572,9 +633,9 @@ fn matmul_block(
                                 let form =
                                     &w.q8()[q..q + form_sb * peregrine_kernels::kq8::Q8K_SIZE];
                                 let out = &mut blk[..KQ_TILE_ROWS * nb];
-                                let fa: &peregrine_kernels::kq::KqActs =
-                                    if n % 256 == 0 { kq } else { &kq_pad };
-                                mk.q8k_gemm(form, form_sb, fa, nb, out);
+                                // X04: the padded fill now reuses `kq` too, so
+                                // there is no separate scratch buffer to choose.
+                                mk.q8k_gemm(form, form_sb, kq, nb, out);
                                 let lo = r.max(t * KQ_TILE_ROWS) - t * KQ_TILE_ROWS;
                                 let hi = rz.min((t + 1) * KQ_TILE_ROWS) - t * KQ_TILE_ROWS;
                                 let u = Untiler {
@@ -1515,7 +1576,7 @@ mod tests {
             serial.fill_with(&acts, sum256);
             let mut parallel = peregrine_kernels::kq::KqActs::default();
             let pool = Pool::new(4);
-            fill_form(&pool, &mut parallel, &acts, sum256);
+            fill_form(&pool, &mut parallel, &acts, sum256, false, false);
             assert_eq!(serial.q, parallel.q, "codes, sum256={sum256}");
             assert_eq!(serial.d, parallel.d, "scales, sum256={sum256}");
             assert_eq!(serial.bs, parallel.bs, "run sums, sum256={sum256}");
@@ -1525,6 +1586,56 @@ mod tests {
                 serial.sum256, parallel.sum256,
                 "whole-block sums, sum256={sum256}"
             );
+        }
+    }
+
+    /// X04: the parallel form-only fill, at both widths, is the serial one's
+    /// bytes — including the zeroed tail lanes of a partial last group. The
+    /// padded case is Qwen's 896-wide rows; it used to be a separate buffer
+    /// filled on the caller, and is now the pool's job like every other fill.
+    #[test]
+    fn the_parallel_q8_only_form_fill_is_the_serial_fill() {
+        use peregrine_kernels::kq::{fill_group_q8_only, ACT_GROUP};
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (n, padded, rows) in [(4096usize, false, 71usize), (896usize, true, 300usize)] {
+            let n_sb = n.div_ceil(256);
+            let acts: Vec<QuantAct> = (0..rows)
+                .map(|_| QuantAct {
+                    n,
+                    prompt: true,
+                    qk: (0..n_sb * 256).map(|_| next() as i8).collect(),
+                    dk: (0..n_sb).map(|_| next() as f32 / u32::MAX as f32).collect(),
+                    bsums: (0..n_sb * 16)
+                        .map(|_| (next() % 256) as i16 - 128)
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect();
+            let mut serial = peregrine_kernels::kq::KqActs::default();
+            serial.size_for_q8_only(&acts, padded);
+            let groups = acts.len().div_ceil(ACT_GROUP);
+            for g in 0..groups {
+                fill_group_q8_only(
+                    &mut serial.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                    &mut serial.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                    &mut serial.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                    &acts,
+                    g,
+                    n_sb,
+                );
+            }
+            let mut parallel = peregrine_kernels::kq::KqActs::default();
+            let pool = Pool::new(4);
+            fill_form(&pool, &mut parallel, &acts, false, padded, true);
+            assert_eq!(serial.q, parallel.q, "n {n}: codes");
+            assert_eq!(serial.d, parallel.d, "n {n}: scales");
+            assert_eq!(serial.sum256, parallel.sum256, "n {n}: sums");
         }
     }
 }

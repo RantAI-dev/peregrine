@@ -878,13 +878,9 @@ impl KqActs {
         }
     }
 
-    /// The sizing half of `KqActs::fill_with`: sets `rows`, `n` and `n_sb` and sizes
-    /// (zeroing) the six buffers.
-    ///
-    /// Split out so a fill split across a pool can size the buffer once, on the caller,
-    /// and then have each worker write only its own groups (S5.4o). The bytes are the
-    /// same as the serial fill's.
-    pub fn size_for(&mut self, acts: &[QuantAct], sum256: bool, padded: bool) {
+    /// The activation's width and its number of 256-weight super-blocks, checked
+    /// once for both sizing paths (X04).
+    fn layout(acts: &[QuantAct], padded: bool) -> (usize, usize) {
         assert!(!acts.is_empty(), "no activation to interleave");
         let n = acts[0].n;
         let n_sb = if n.is_multiple_of(256) {
@@ -900,24 +896,61 @@ impl KqActs {
             acts.iter().all(|a| a.n == n && a.qk.len() == n_sb * 256),
             "the activations are not in the per-256 layout"
         );
+        (n, n_sb)
+    }
+
+    /// The sizing half of `KqActs::fill_with`: sets `rows`, `n` and `n_sb` and sizes
+    /// the six buffers.
+    ///
+    /// Split out so a fill split across a pool can size the buffer once, on the caller,
+    /// and then have each worker write only its own groups (S5.4o). The bytes are the
+    /// same as the serial fill's.
+    ///
+    /// There is deliberately no `clear()` before the `resize()` calls: `resize` grows
+    /// a buffer with zeros but leaves already-allocated elements alone, and
+    /// [`fill_group`] overwrites every element it will read — including the tail
+    /// lanes of a partial last group, which it now zeroes explicitly. Zeroing an
+    /// allocated buffer here, single-threaded on the caller, only to overwrite it
+    /// on the pool is wasted work (X04).
+    pub fn size_for(&mut self, acts: &[QuantAct], sum256: bool, padded: bool) {
+        let (n, n_sb) = Self::layout(acts, padded);
         let groups = acts.len().div_ceil(ACT_GROUP);
         self.rows = acts.len();
         self.n = n;
         self.n_sb = n_sb;
-        self.q.clear();
         self.q.resize(groups * n_sb * 1024, 0);
-        self.d.clear();
         self.d.resize(groups * n_sb * ACT_GROUP, 0.0);
-        self.bs.clear();
         self.bs.resize(groups * n_sb * ACT_GROUP * 8, 0);
-        self.bs16.clear();
         self.bs16.resize(groups * n_sb * ACT_GROUP * 16, 0);
-        self.bsp.clear();
         self.bsp.resize(groups * n_sb * ACT_GROUP * 4, 0);
-        self.sum256.clear();
         if sum256 {
             self.sum256.resize(groups * n_sb * ACT_GROUP, 0);
+        } else {
+            self.sum256.clear();
         }
+    }
+
+    /// [`KqActs::size_for`] for the 8-bit prompt form's own use: sizes only `q`, `d`
+    /// and `sum256`, leaving `bs`, `bs16` and `bsp` at whatever size a previous fill
+    /// gave them (X04).
+    ///
+    /// `q8k_gemm` reads exactly `q`, `d` and `sum256` — the exact k-quant tile
+    /// kernels that read the three skipped buffers never share a batch with a
+    /// form-only fill — so not writing them changes no result. On a 512-token pass
+    /// that is ~1.8 MiB of interleaving a layer does not have to do.
+    ///
+    /// [`fill_group_q8_only`] writes every element of the three owned buffers,
+    /// including explicit zeros in the tail lanes of a partial last group, so a
+    /// shrink from a wider batch cannot leak stale bytes into this one.
+    pub fn size_for_q8_only(&mut self, acts: &[QuantAct], padded: bool) {
+        let (n, n_sb) = Self::layout(acts, padded);
+        let groups = acts.len().div_ceil(ACT_GROUP);
+        self.rows = acts.len();
+        self.n = n;
+        self.n_sb = n_sb;
+        self.q.resize(groups * n_sb * 1024, 0);
+        self.d.resize(groups * n_sb * ACT_GROUP, 0.0);
+        self.sum256.resize(groups * n_sb * ACT_GROUP, 0);
     }
 }
 
@@ -945,11 +978,15 @@ pub fn fill_group(
             let dst = base + j * 32;
             for t in 0..ACT_GROUP {
                 let b = g * ACT_GROUP + t;
+                let at = dst + t * 8;
                 if b >= acts.len() {
+                    // A partial last group must not leave the codes of a wider
+                    // previous batch in the lanes with no activation (X04).
+                    q[at..at + 8].fill(0);
                     continue;
                 }
                 let src = &acts[b].qk[sb * 256 + j * 8..sb * 256 + j * 8 + 8];
-                q[dst + t * 8..dst + t * 8 + 8].copy_from_slice(src);
+                q[at..at + 8].copy_from_slice(src);
             }
         }
         let dbase = sb * ACT_GROUP;
@@ -959,6 +996,15 @@ pub fn fill_group(
         for t in 0..ACT_GROUP {
             let b = g * ACT_GROUP + t;
             if b >= acts.len() {
+                // Likewise every scale and sum lane of a padded row is zero, so
+                // a zero code contributes nothing and stale bytes cannot leak.
+                d[dbase + t] = 0.0;
+                bs[bbase + t * 8..bbase + (t + 1) * 8].fill(0);
+                bs16[bbase16 + t * 16..bbase16 + (t + 1) * 16].fill(0);
+                bsp[pbase + t * 4..pbase + (t + 1) * 4].fill(0);
+                if let Some(s) = sum256.as_deref_mut() {
+                    s[dbase + t] = 0;
+                }
                 continue;
             }
             d[dbase + t] = acts[b].dk[sb];
@@ -988,6 +1034,60 @@ pub fn fill_group(
                 }
                 s[dbase + t] = total;
             }
+        }
+    }
+}
+
+/// Interleaves one group for the fast prompt form alone (X04): only `q`, `d` and
+/// `sum256` are written. `bs`, `bs16` and `bsp` are left untouched because the
+/// only kernel reading this buffer on this path, `q8k_gemm`, never reads them.
+///
+/// The whole-super-block sum is taken straight from the sixteen `i16` run sums
+/// in `QuantAct::bsums`. The full [`fill_group`] reaches the same integer by
+/// first pairing them into eight `bs` lanes and then adding those: every
+/// partial sum is exact in `i32`, so the two orders give identical bits.
+///
+/// A partial last group's lanes with no activation are zeroed in all three
+/// buffers, so shrinking from a wider batch cannot leak stale bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_group_q8_only(
+    q: &mut [i8],
+    d: &mut [f32],
+    sum256: &mut [i32],
+    acts: &[QuantAct],
+    g: usize,
+    n_sb: usize,
+) {
+    for sb in 0..n_sb {
+        let base = sb * 1024;
+        for j in 0..32 {
+            let dst = base + j * 32;
+            for t in 0..ACT_GROUP {
+                let b = g * ACT_GROUP + t;
+                let at = dst + t * 8;
+                if b >= acts.len() {
+                    q[at..at + 8].fill(0);
+                    continue;
+                }
+                let src = &acts[b].qk[sb * 256 + j * 8..sb * 256 + j * 8 + 8];
+                q[at..at + 8].copy_from_slice(src);
+            }
+        }
+        let dbase = sb * ACT_GROUP;
+        for t in 0..ACT_GROUP {
+            let b = g * ACT_GROUP + t;
+            if b >= acts.len() {
+                d[dbase + t] = 0.0;
+                sum256[dbase + t] = 0;
+                continue;
+            }
+            d[dbase + t] = acts[b].dk[sb];
+            let rs = &acts[b].bsums[sb * 16..sb * 16 + 16];
+            let mut total = 0i32;
+            for &s in rs {
+                total += s as i32;
+            }
+            sum256[dbase + t] = total;
         }
     }
 }
@@ -1671,6 +1771,92 @@ mod tests {
                     &tile[at..at + 8],
                     &src[r * 144 + 16 + c * 8..r * 144 + 16 + c * 8 + 8]
                 );
+            }
+        }
+    }
+
+    /// An activation with a deterministic per-256 layout, built directly so the
+    /// test does not depend on the process's fast-prompt option (which decides
+    /// whether `QuantAct::fill` pads a 896-wide row).
+    fn laid_out_act(rng: &mut Rng, n: usize) -> QuantAct {
+        let sb = n.div_ceil(256);
+        QuantAct {
+            n,
+            prompt: true,
+            qk: (0..sb * 256).map(|_| rng.next_u8() as i8).collect(),
+            dk: (0..sb)
+                .map(|_| rng.next_u8() as f32 / 255.0 - 0.5)
+                .collect(),
+            bsums: (0..sb * 16)
+                .map(|_| (rng.next_u8() as i32 - 128) as i16)
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The serial half of the form-only fill, as `linear::fill_form` runs it when
+    /// there is no pool to split groups over.
+    fn fill_only(kq: &mut KqActs, acts: &[QuantAct], padded: bool) {
+        kq.size_for_q8_only(acts, padded);
+        let groups = acts.len().div_ceil(ACT_GROUP);
+        let n_sb = kq.n_sb;
+        for g in 0..groups {
+            fill_group_q8_only(
+                &mut kq.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                &mut kq.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                &mut kq.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                acts,
+                g,
+                n_sb,
+            );
+        }
+    }
+
+    #[test]
+    fn fill_group_q8_only_matches_full_fill_and_clears_tail() {
+        let mut rng = Rng(0xFACE_0FF1_CECA_FEED);
+        for n in [256usize, 512, 896] {
+            let padded = !n.is_multiple_of(256);
+            let n_sb = n.div_ceil(256);
+            let wide: Vec<QuantAct> = (0..17).map(|_| laid_out_act(&mut rng, n)).collect();
+            for nb in [1usize, 3, 4, 5, 16, 17] {
+                let acts = &wide[..nb];
+                let mut full = KqActs::default();
+                full.fill_impl(acts, true, padded);
+                // Start from a buffer that held a *wider* batch: its last group's
+                // unused lanes hold non-zero codes, scales and sums. Shrinking
+                // must zero every one of them, not leave a stale byte behind.
+                let mut only = KqActs::default();
+                only.fill_impl(&wide[..16], true, padded);
+                fill_only(&mut only, acts, padded);
+
+                assert_eq!(only.q, full.q, "n {n} nb {nb}: codes differ");
+                assert_eq!(only.d, full.d, "n {n} nb {nb}: scales differ");
+                assert_eq!(only.sum256, full.sum256, "n {n} nb {nb}: sums differ");
+                assert_eq!(only.n, n);
+                assert_eq!(only.n_sb, n_sb);
+
+                let groups = nb.div_ceil(ACT_GROUP);
+                assert_eq!(only.q.len(), groups * n_sb * 1024);
+                assert_eq!(only.d.len(), groups * n_sb * ACT_GROUP);
+                assert_eq!(only.sum256.len(), groups * n_sb * ACT_GROUP);
+                if nb % ACT_GROUP != 0 {
+                    let g = nb / ACT_GROUP;
+                    for sb in 0..n_sb {
+                        for t in nb % ACT_GROUP..ACT_GROUP {
+                            let row = (g * n_sb + sb) * ACT_GROUP + t;
+                            for j in 0..32 {
+                                let at = g * n_sb * 1024 + sb * 1024 + j * 32 + t * 8;
+                                assert!(
+                                    only.q[at..at + 8].iter().all(|&c| c == 0),
+                                    "n {n} nb {nb}: stale codes at q[{at}]"
+                                );
+                            }
+                            assert_eq!(only.d[row], 0.0, "n {n} nb {nb}: stale scale");
+                            assert_eq!(only.sum256[row], 0, "n {n} nb {nb}: stale sum");
+                        }
+                    }
+                }
             }
         }
     }
