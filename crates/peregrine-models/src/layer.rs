@@ -47,6 +47,13 @@ pub(crate) struct AttnWeights {
 /// `st.xb2` in the same pass.
 ///
 /// The rows are `nb` wide: `d_model` for the residual, `q_dim` for the attention's output.
+#[cfg(any(
+    feature = "arch-llama",
+    feature = "arch-qwen",
+    feature = "arch-qwen3moe",
+    feature = "arch-phi3",
+    feature = "arch-mistral3"
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_rows_no_resid(
     w: &Weights,
@@ -67,6 +74,13 @@ pub(crate) fn attention_rows_no_resid(
 
 /// As [`attention_rows_no_resid`], but also leaves the layer's own attention norm to the caller:
 /// dense has already fused the previous layer's post-FFN residual into it.
+#[cfg(any(
+    feature = "arch-llama",
+    feature = "arch-qwen",
+    feature = "arch-qwen3moe",
+    feature = "arch-phi3",
+    feature = "arch-mistral3"
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_rows_no_norm_no_resid(
     w: &Weights,
@@ -85,6 +99,13 @@ pub(crate) fn attention_rows_no_norm_no_resid(
     );
 }
 
+#[cfg(any(
+    feature = "arch-llama",
+    feature = "arch-qwen",
+    feature = "arch-qwen3moe",
+    feature = "arch-phi3",
+    feature = "arch-mistral3"
+))]
 #[allow(clippy::too_many_arguments)]
 fn attention_rows_inner(
     w: &Weights,
