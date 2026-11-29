@@ -25,7 +25,7 @@
 use std::time::Instant;
 
 use peregrine_core::arch::{ActLayout, Architecture, Causality, Family, Loaded};
-use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, Sched};
+use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, row_sched};
 use peregrine_core::blocks::ROW_PARALLEL;
 use peregrine_core::gguf::{Gguf, TensorInfo};
 use peregrine_core::model::{Config, Linear, State, StepStats, TileStore, Weights};
@@ -613,7 +613,7 @@ fn norm_rows_nobias(
         out,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, oc| {
             let n = rows.len();
             vmath::layer_norm_rows_nobias(&x[rows.start * dim..rows.end * dim], w, eps, dim, n, oc);
@@ -648,7 +648,7 @@ fn gated_compact(
         hb2,
         n_ff,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, hc, oc| {
             for (i, _r) in rows.enumerate() {
                 let row = &mut hc[i * 2 * n_ff..(i + 1) * 2 * n_ff];
@@ -970,7 +970,7 @@ impl Architecture for ModernBert {
                     &mut st.v,
                     kvd,
                     nb,
-                    Sched::Static,
+                    row_sched(nb, pool.width()),
                     |_wk, rows, qc, kc, vc| {
                         for (i, r) in rows.enumerate() {
                             let src = &qkv[r * qkv_width..(r + 1) * qkv_width];

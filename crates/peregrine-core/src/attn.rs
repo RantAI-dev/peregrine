@@ -788,18 +788,25 @@ fn fast_walk(
     let p_end = t.p1.min(max_ctx);
     let mut blk = t.p0.max(p_min_task / BLOCK * BLOCK);
     let mut alpha = [1.0f32; MAX_PARTIAL_ROWS];
-    // On aarch64 a F16 cache is read in the kernels' registers: the conversion is
-    // exact, so the fast order's pieces see the same keys and values for half the
-    // bytes the widened tile would stream (S5.4n).
+    // The cache's F16 halves can be read in the kernels' registers. On x86 only
+    // the value mix takes them: one conversion per 16 lanes is shared by up to
+    // four rows and saves the V widening pass. The score body would instead
+    // convert once per row group rather than once per tile — measured 2–3%
+    // slower at every visible length on Zen 5 — so keys keep the widened tile.
+    // Both conversions are exact, so a row's fast-order bits do not move.
+    // `body_ok` keeps a head width outside the ZMM bodies on the scalar twin,
+    // which needs its widened tile.
+    #[cfg(target_arch = "x86_64")]
+    let (direct_k, direct_v) = (false, f16_direct(kv, sh) && fast::body_ok(hd));
     #[cfg(target_arch = "aarch64")]
-    let direct = f16_direct(kv, sh);
-    #[cfg(not(target_arch = "aarch64"))]
-    let direct = false;
+    let (direct_k, direct_v) = (f16_direct(kv, sh), f16_direct(kv, sh));
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let (direct_k, direct_v) = (false, false);
     while blk < p_end {
         let bn = ((blk / BLOCK + 1) * BLOCK - blk).min(p_end - blk);
         // 1. The keys: score every group of rows that sees this tile, and fold each
         //    row's own soft-max over its own piece.
-        let k16 = direct.then(|| kv.block_bytes(true, layer, kh, blk, bn));
+        let k16 = direct_k.then(|| kv.block_bytes(true, layer, kh, blk, bn));
         if k16.is_none() {
             kv.decode_block(true, layer, kh, blk, bn, &mut sc.kf);
         }
@@ -872,7 +879,7 @@ fn fast_walk(
             lr = nxt;
         }
         // 2. The values: the same tiles, the same groups, mixed ascending.
-        let v16 = direct.then(|| kv.block_bytes(false, layer, kh, blk, bn));
+        let v16 = direct_v.then(|| kv.block_bytes(false, layer, kh, blk, bn));
         if v16.is_none() {
             kv.decode_block(false, layer, kh, blk, bn, &mut sc.kf);
         }
@@ -2130,6 +2137,98 @@ pub mod fast {
         let _ = sc;
     }
 
+    /// [`scores_zmm`] on the cache's own F16 halves: `vcvtph2ps` widens each key block
+    /// in a register, then the same four-row × four-key accumulators and [`hsum16x4`]
+    /// tree compute its score. The widening is exact, so reading the halves only cuts
+    /// the tile's bytes in two — it moves no bit of any score.
+    ///
+    /// # Safety
+    /// AVX-512F/DQ, FMA and F16C must be available; `hd` must be a multiple of 16; `q`
+    /// must hold `hd` floats at every `rows[r] · hd`, `k` the level's keys as F16 halves
+    /// at `hd`, and `s` `len` floats at every `rows[r] · sstride`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512dq,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scores_f16_zmm(
+        q: *const f32,
+        hd: usize,
+        k: *const u8,
+        rows: &[usize; FAST_ROWS],
+        nrows: usize,
+        len: usize,
+        scale: f32,
+        s: *mut f32,
+        sstride: usize,
+        sofs: usize,
+    ) {
+        use std::arch::x86_64::*;
+        assert!(
+            hd.is_multiple_of(LANES),
+            "the fast body takes whole 16-lane blocks"
+        );
+        let nblk = hd / LANES;
+        let mut j = 0;
+        while j + 4 <= len {
+            let mut a = [[_mm512_setzero_ps(); 4]; FAST_ROWS];
+            for b in 0..nblk {
+                let d = b * LANES;
+                let mut qv = [_mm512_setzero_ps(); FAST_ROWS];
+                for (r, qr) in qv.iter_mut().enumerate() {
+                    // SAFETY: `q` holds `hd` floats at every active row and
+                    // `d + LANES <= hd`.
+                    if r < nrows {
+                        *qr = _mm512_loadu_ps(q.add(rows[r] * hd + d));
+                    }
+                }
+                let mut kv = [_mm512_setzero_ps(); 4];
+                for (u, kk) in kv.iter_mut().enumerate() {
+                    // SAFETY: `j + 4 <= len` keys' halves are in bounds, 16 halves
+                    // (`hd` is a multiple of 16) at `d` within each.
+                    let halves =
+                        _mm256_loadu_si256(k.add(((j + u) * hd + d) * 2) as *const __m256i);
+                    *kk = _mm512_cvtph_ps(halves);
+                }
+                for r in 0..FAST_ROWS {
+                    for u in 0..4 {
+                        a[r][u] = _mm512_fmadd_ps(qv[r], kv[u], a[r][u]);
+                    }
+                }
+            }
+            for r in 0..nrows {
+                // SAFETY: AVX-512F/DQ are enabled on this function.
+                let sums = unsafe { hsum16x4(a[r]) };
+                // SAFETY: `s` holds `sstride` floats at every active row and
+                // `j + 4 <= len <= sstride`.
+                let dst = s.add(rows[r] * sstride + sofs + j);
+                for (u, t) in sums.iter().enumerate() {
+                    *dst.add(u) = *t * scale;
+                }
+            }
+            j += 4;
+        }
+        while j < len {
+            let mut a = [_mm512_setzero_ps(); FAST_ROWS];
+            for b in 0..nblk {
+                let d = b * LANES;
+                // SAFETY: the tail key is inside `len` and `d + LANES <= hd`.
+                let halves = _mm256_loadu_si256(k.add((j * hd + d) * 2) as *const __m256i);
+                let kk = _mm512_cvtph_ps(halves);
+                for (r, ar) in a.iter_mut().enumerate() {
+                    // SAFETY: `q` holds `hd` floats at every active row.
+                    if r < nrows {
+                        *ar = _mm512_fmadd_ps(_mm512_loadu_ps(q.add(rows[r] * hd + d)), kk, *ar);
+                    }
+                }
+            }
+            for r in 0..nrows {
+                // SAFETY: AVX-512F is enabled on this function and this row has
+                // `len` score slots.
+                *s.add(rows[r] * sstride + sofs + j) = unsafe { hsum16(a[r]) } * scale;
+            }
+            j += 1;
+        }
+    }
+
     /// Four [`hsum16`]s at once: each accumulator is folded to eight lanes, then the
     /// four folds are reduced by the transposed `hadd` tree, whose lanes are
     /// `T8(v[l] + v[l+8])` of each — the definition's `T16`, four times, bit for bit.
@@ -2250,6 +2349,96 @@ pub mod fast {
         }
     }
 
+    /// [`mix_zmm`] on the cache's own F16 halves: one `vcvtph2ps` per 16 lanes of a
+    /// position feeds all four rows' chains, so the halves are only fewer bytes —
+    /// widening them is exact, so every row keeps its mix bits.
+    ///
+    /// # Safety
+    /// AVX-512F/DQ, FMA and F16C must be available; `hd` a multiple of 16; `v` `len · hd`
+    /// F16 halves; `p` `len` floats at every `rows[r] · pstride`; `o` `hd` floats at every
+    /// `rows[r] · hd`. The caller pads `rows` with a valid row; only the first `nrows`
+    /// are written back.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512dq,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn mix_f16_zmm(
+        o: *mut f32,
+        hd: usize,
+        alpha: *const f32,
+        rows: &[usize; FAST_ROWS],
+        nrows: usize,
+        p: *const f32,
+        pstride: usize,
+        v: *const u8,
+        len: usize,
+    ) {
+        use std::arch::x86_64::*;
+        assert!(
+            hd.is_multiple_of(LANES),
+            "the fast body takes whole 16-lane blocks"
+        );
+        let mut d0 = 0;
+        while d0 + 64 <= hd {
+            let mut acc = [[_mm512_setzero_ps(); 4]; FAST_ROWS];
+            for (r, ar) in acc.iter_mut().enumerate() {
+                // SAFETY: `alpha`, `o` and `rows` are as `mix_zmm` requires.
+                let al = _mm512_set1_ps(*alpha.add(rows[r]));
+                for (l, a) in ar.iter_mut().enumerate() {
+                    // SAFETY: `o` holds `hd` floats at every active row and
+                    // `d0 + l * LANES + LANES <= hd`.
+                    *a = _mm512_mul_ps(_mm512_loadu_ps(o.add(rows[r] * hd + d0 + l * LANES)), al);
+                }
+            }
+            for j in 0..len {
+                let mut vv = [_mm512_setzero_ps(); 4];
+                for (l, x) in vv.iter_mut().enumerate() {
+                    // SAFETY: `v` holds `len · hd` halves and this position's four
+                    // 16-lane blocks lie inside its `hd` halves.
+                    let halves =
+                        _mm256_loadu_si256(v.add((j * hd + d0 + l * LANES) * 2) as *const __m256i);
+                    *x = _mm512_cvtph_ps(halves);
+                }
+                for (r, ar) in acc.iter_mut().enumerate() {
+                    // SAFETY: `p` holds `len` weights at every active row.
+                    let w = _mm512_set1_ps(*p.add(rows[r] * pstride + j));
+                    for (l, a) in ar.iter_mut().enumerate() {
+                        *a = _mm512_fmadd_ps(w, vv[l], *a);
+                    }
+                }
+            }
+            for (r, ar) in acc.iter().enumerate().take(nrows) {
+                for (l, a) in ar.iter().enumerate() {
+                    // SAFETY: the first `nrows` rows each own `hd` floats in `o`.
+                    _mm512_storeu_ps(o.add(rows[r] * hd + d0 + l * LANES), *a);
+                }
+            }
+            d0 += 64;
+        }
+        // A head's last lane blocks (80 and 16 wide heads are not a multiple of 64).
+        while d0 < hd {
+            let mut acc = [_mm512_setzero_ps(); FAST_ROWS];
+            for (r, a) in acc.iter_mut().enumerate() {
+                // SAFETY: `alpha` and `o` are as `mix_zmm` requires.
+                let al = _mm512_set1_ps(*alpha.add(rows[r]));
+                *a = _mm512_mul_ps(_mm512_loadu_ps(o.add(rows[r] * hd + d0)), al);
+            }
+            for j in 0..len {
+                // SAFETY: `v` holds `len · hd` halves and `d0 + LANES <= hd`.
+                let halves = _mm256_loadu_si256(v.add((j * hd + d0) * 2) as *const __m256i);
+                let vv = _mm512_cvtph_ps(halves);
+                for (r, a) in acc.iter_mut().enumerate() {
+                    // SAFETY: `p` holds `len` weights at every active row.
+                    *a = _mm512_fmadd_ps(_mm512_set1_ps(*p.add(rows[r] * pstride + j)), vv, *a);
+                }
+            }
+            for (r, a) in acc.iter().enumerate().take(nrows) {
+                // SAFETY: the first `nrows` rows each own `hd` floats in `o`.
+                _mm512_storeu_ps(o.add(rows[r] * hd + d0), *a);
+            }
+            d0 += LANES;
+        }
+    }
+
     /// [`denom_twin`] sixteen keys at a time.
     ///
     /// # Safety
@@ -2258,29 +2447,79 @@ pub mod fast {
     #[target_feature(enable = "avx512f,avx512dq,fma")]
     pub(super) unsafe fn denom_zmm(s: &mut [f32], m_old: f32) -> (f32, f64, f32) {
         use std::arch::x86_64::*;
-        let m_new = crate::vmath::max(s).max(m_old);
+        // Max is order-free, so a ZMM reduction gives exactly the scalar fold's bits
+        // without the generic tier dispatch's store and scalar re-fold.
+        let mut mx = _mm512_set1_ps(f32::NEG_INFINITY);
+        let mut g = 0;
+        while g + LANES <= s.len() {
+            // SAFETY: `s` holds `s.len()` floats and `g + LANES` is inside it.
+            mx = _mm512_max_ps(mx, _mm512_loadu_ps(s.as_ptr().add(g)));
+            g += LANES;
+        }
+        // SAFETY: AVX-512F is enabled on this function.
+        let mut m_s = _mm512_reduce_max_ps(mx);
+        while g < s.len() {
+            m_s = m_s.max(s[g]);
+            g += 1;
+        }
+        let m_new = m_s.max(m_old);
         let sh = _mm512_set1_ps(m_new);
         let mut sum = 0.0f64;
-        let mut g = 0;
-        while g < s.len() {
-            let n = s.len() - g;
-            let (v, valid) = if n >= LANES {
-                let x = _mm512_sub_ps(_mm512_loadu_ps(s.as_ptr().add(g)), sh);
-                (peregrine_kernels::vmath::exp16(x), u16::MAX)
-            } else {
-                let mask = (1u16 << n) - 1;
-                let x = _mm512_maskz_loadu_ps(mask, s.as_ptr().add(g));
-                (
-                    _mm512_maskz_mov_ps(
+        if s.len() == 4 * LANES {
+            // The full `BLOCK`: four independent exponentials keep Zen 5's two
+            // AVX-512 pipes busy, then the same ascending f64 fold as the twin.
+            // SAFETY: `s` holds 64 floats, so all four 16-lane loads are in bounds.
+            let v0 =
+                peregrine_kernels::vmath::exp16(_mm512_sub_ps(_mm512_loadu_ps(s.as_ptr()), sh));
+            let v1 = peregrine_kernels::vmath::exp16(_mm512_sub_ps(
+                _mm512_loadu_ps(s.as_ptr().add(LANES)),
+                sh,
+            ));
+            let v2 = peregrine_kernels::vmath::exp16(_mm512_sub_ps(
+                _mm512_loadu_ps(s.as_ptr().add(2 * LANES)),
+                sh,
+            ));
+            let v3 = peregrine_kernels::vmath::exp16(_mm512_sub_ps(
+                _mm512_loadu_ps(s.as_ptr().add(3 * LANES)),
+                sh,
+            ));
+            // SAFETY: the four stores land in the same 64 floats the loads read.
+            unsafe {
+                _mm512_storeu_ps(s.as_mut_ptr(), v0);
+                _mm512_storeu_ps(s.as_mut_ptr().add(LANES), v1);
+                _mm512_storeu_ps(s.as_mut_ptr().add(2 * LANES), v2);
+                _mm512_storeu_ps(s.as_mut_ptr().add(3 * LANES), v3);
+            }
+            // SAFETY: AVX-512F/DQ are enabled on this function.
+            unsafe {
+                sum = hsum16(v0) as f64 + hsum16(v1) as f64 + hsum16(v2) as f64 + hsum16(v3) as f64;
+            }
+        } else {
+            g = 0;
+            while g < s.len() {
+                let n = s.len() - g;
+                let (v, valid) = if n >= LANES {
+                    // SAFETY: `g + LANES <= s.len()`.
+                    let x = _mm512_sub_ps(_mm512_loadu_ps(s.as_ptr().add(g)), sh);
+                    (peregrine_kernels::vmath::exp16(x), u16::MAX)
+                } else {
+                    let mask = (1u16 << n) - 1;
+                    // SAFETY: a masked load touches only the `n` live lanes.
+                    let x = _mm512_maskz_loadu_ps(mask, s.as_ptr().add(g));
+                    (
+                        _mm512_maskz_mov_ps(
+                            mask,
+                            peregrine_kernels::vmath::exp16(_mm512_sub_ps(x, sh)),
+                        ),
                         mask,
-                        peregrine_kernels::vmath::exp16(_mm512_sub_ps(x, sh)),
-                    ),
-                    mask,
-                )
-            };
-            _mm512_mask_storeu_ps(s.as_mut_ptr().add(g), valid, v);
-            sum += hsum16(v) as f64;
-            g += LANES;
+                    )
+                };
+                // SAFETY: `valid` confines the store to the `n` live lanes.
+                _mm512_mask_storeu_ps(s.as_mut_ptr().add(g), valid, v);
+                // SAFETY: AVX-512F/DQ are enabled on this function.
+                sum += unsafe { hsum16(v) } as f64;
+                g += LANES;
+            }
         }
         (m_new, sum, crate::vmath::det_exp(m_old - m_new))
     }
@@ -2610,18 +2849,32 @@ pub mod fast {
                 // `MAX_PARTIAL_ROWS` and `s_tile` holds one `BLOCK` row each; `k16`
                 // holds the tile's halves and the widened tile its floats.
                 unsafe {
-                    scores_zmm(
-                        sc.q.as_ptr(),
-                        hd,
-                        sc.kf.as_ptr().add(j * hd),
-                        rows,
-                        nrows,
-                        len,
-                        scale,
-                        sc.s_tile.as_mut_ptr(),
-                        BLOCK,
-                        j,
-                    )
+                    match k16 {
+                        Some(k) => scores_f16_zmm(
+                            sc.q.as_ptr(),
+                            hd,
+                            k.as_ptr(),
+                            rows,
+                            nrows,
+                            len,
+                            scale,
+                            sc.s_tile.as_mut_ptr(),
+                            BLOCK,
+                            j,
+                        ),
+                        None => scores_zmm(
+                            sc.q.as_ptr(),
+                            hd,
+                            sc.kf.as_ptr().add(j * hd),
+                            rows,
+                            nrows,
+                            len,
+                            scale,
+                            sc.s_tile.as_mut_ptr(),
+                            BLOCK,
+                            j,
+                        ),
+                    }
                 };
                 return;
             }
@@ -2693,19 +2946,33 @@ pub mod fast {
                 let one = [1.0f32; MAX_PARTIAL_ROWS];
                 let al = if first { alpha.as_ptr() } else { one.as_ptr() };
                 // SAFETY: as `scores_rows`; `al` is indexed by the same scratch rows,
-                // `p` is the row's own scores of this piece, and `v` the tile's values.
+                // `p` is the row's own scores of this piece, and `v16` the tile's
+                // halves (or `kf` its widened floats).
                 unsafe {
-                    mix_zmm(
-                        sc.o.as_mut_ptr(),
-                        hd,
-                        al,
-                        rows,
-                        nrows,
-                        sc.s_tile.as_ptr().add(j),
-                        BLOCK,
-                        sc.kf.as_ptr().add(j * hd),
-                        len,
-                    )
+                    match v16 {
+                        Some(v) => mix_f16_zmm(
+                            sc.o.as_mut_ptr(),
+                            hd,
+                            al,
+                            rows,
+                            nrows,
+                            sc.s_tile.as_ptr().add(j),
+                            BLOCK,
+                            v.as_ptr(),
+                            len,
+                        ),
+                        None => mix_zmm(
+                            sc.o.as_mut_ptr(),
+                            hd,
+                            al,
+                            rows,
+                            nrows,
+                            sc.s_tile.as_ptr().add(j),
+                            BLOCK,
+                            sc.kf.as_ptr().add(j * hd),
+                            len,
+                        ),
+                    }
                 };
                 return;
             }
@@ -6512,6 +6779,209 @@ mod tests {
         assert_eq!(
             failures, 0,
             "{failures} F16-direct fast values differ from the widened bodies"
+        );
+    }
+
+    /// The x86 F16-direct ZMM score body against both the widened ZMM body and the
+    /// definition, bit for bit, at the widths and piece lengths the fast mode takes.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fast_scores_f16_zmm_bit_identical_to_widened_and_twin() {
+        if !fast::tier() {
+            eprintln!("skip: this tier keeps the exact attention for prompt rows");
+            return;
+        }
+        let mut failures = 0usize;
+        for hd in [64usize, 80, 128, 256] {
+            for nrows in [1usize, 2, 3, 4] {
+                for len in [1usize, 3, 4, 17, 64] {
+                    let vf = prng(0x51 + hd as u64 + len as u64, len * hd);
+                    let halves: Vec<u8> = vf
+                        .iter()
+                        .flat_map(|x| peregrine_kernels::quant::f32_to_f16(*x).to_le_bytes())
+                        .collect();
+                    let widened: Vec<f32> = halves
+                        .chunks_exact(2)
+                        .map(|b| peregrine_kernels::format::f16(u16::from_le_bytes([b[0], b[1]])))
+                        .collect();
+                    let q = prng(0x53 + hd as u64, fast::FAST_ROWS * hd);
+                    let rows: [usize; fast::FAST_ROWS] = std::array::from_fn(|r| r);
+                    let mut want = vec![0.0f32; fast::FAST_ROWS * len];
+                    let mut widened_out = vec![0.0f32; fast::FAST_ROWS * len];
+                    let mut got = vec![0.0f32; fast::FAST_ROWS * len];
+                    for r in 0..nrows {
+                        fast::scores_twin(
+                            &q[r * hd..][..hd],
+                            &widened,
+                            len,
+                            hd,
+                            0.125,
+                            &mut want[r * len..(r + 1) * len],
+                        );
+                    }
+                    // SAFETY: the tier's features are checked by `fast::tier()`;
+                    // every buffer holds `FAST_ROWS · hd`/`· len` elements and `hd`
+                    // is a multiple of 16 for every width in this grid.
+                    unsafe {
+                        fast::scores_zmm(
+                            q.as_ptr(),
+                            hd,
+                            widened.as_ptr(),
+                            &rows,
+                            nrows,
+                            len,
+                            0.125,
+                            widened_out.as_mut_ptr(),
+                            len,
+                            0,
+                        );
+                        fast::scores_f16_zmm(
+                            q.as_ptr(),
+                            hd,
+                            halves.as_ptr(),
+                            &rows,
+                            nrows,
+                            len,
+                            0.125,
+                            got.as_mut_ptr(),
+                            len,
+                            0,
+                        );
+                    }
+                    for at in 0..fast::FAST_ROWS * len {
+                        if got[at].to_bits() != widened_out[at].to_bits()
+                            || got[at].to_bits() != want[at].to_bits()
+                        {
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            failures, 0,
+            "{failures} F16-direct fast scores differ from the widened body or the twin"
+        );
+    }
+
+    /// The x86 F16-direct ZMM mix body against the widened ZMM body and the
+    /// definition, bit for bit, at the widths and piece lengths the fast mode takes.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fast_mix_f16_zmm_bit_identical_to_widened_and_twin() {
+        if !fast::tier() {
+            eprintln!("skip: this tier keeps the exact attention for prompt rows");
+            return;
+        }
+        let mut failures = 0usize;
+        for hd in [64usize, 80, 128, 256] {
+            for nrows in [1usize, 2, 3, 4] {
+                for len in [1usize, 3, 4, 17, 64] {
+                    let vf = prng(0x59 + hd as u64 + len as u64, len * hd);
+                    let halves: Vec<u8> = vf
+                        .iter()
+                        .flat_map(|x| peregrine_kernels::quant::f32_to_f16(*x).to_le_bytes())
+                        .collect();
+                    let widened: Vec<f32> = halves
+                        .chunks_exact(2)
+                        .map(|b| peregrine_kernels::format::f16(u16::from_le_bytes([b[0], b[1]])))
+                        .collect();
+                    let p: Vec<f32> = prng(0x5b + len as u64, fast::FAST_ROWS * len)
+                        .iter()
+                        .map(|x| x.abs())
+                        .collect();
+                    let o0 = prng(0x5d + hd as u64, fast::FAST_ROWS * hd);
+                    let alphas = [0.75f32; MAX_PARTIAL_ROWS];
+                    let rows: [usize; fast::FAST_ROWS] = std::array::from_fn(|r| r);
+                    let mut want = o0.clone();
+                    let mut widened_out = o0.clone();
+                    let mut got = o0.clone();
+                    for r in 0..nrows {
+                        fast::mix_twin(
+                            &mut want[r * hd..][..hd],
+                            alphas[r],
+                            &p[r * len..][..len],
+                            &widened,
+                            hd,
+                        );
+                    }
+                    // SAFETY: as above; `o` holds `FAST_ROWS · hd` floats, `p` and
+                    // `alpha` one value per active row, and `v` the tile's halves.
+                    unsafe {
+                        fast::mix_zmm(
+                            widened_out.as_mut_ptr(),
+                            hd,
+                            alphas.as_ptr(),
+                            &rows,
+                            nrows,
+                            p.as_ptr(),
+                            len,
+                            widened.as_ptr(),
+                            len,
+                        );
+                        fast::mix_f16_zmm(
+                            got.as_mut_ptr(),
+                            hd,
+                            alphas.as_ptr(),
+                            &rows,
+                            nrows,
+                            p.as_ptr(),
+                            len,
+                            halves.as_ptr(),
+                            len,
+                        );
+                    }
+                    for at in 0..fast::FAST_ROWS * hd {
+                        if got[at].to_bits() != widened_out[at].to_bits()
+                            || got[at].to_bits() != want[at].to_bits()
+                        {
+                            failures += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            failures, 0,
+            "{failures} F16-direct fast mixes differ from the widened body or the twin"
+        );
+    }
+
+    /// The pipelined ZMM denominator against the definition, bit for bit, at every
+    /// piece length the fast mode takes (including the full `BLOCK`).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn fast_denom_zmm_bit_identical_to_twin() {
+        if !fast::tier() {
+            eprintln!("skip: this tier keeps the exact attention for prompt rows");
+            return;
+        }
+        let mut failures = 0usize;
+        for len in [1usize, 7, 16, 33, 64] {
+            for m_old in [f32::NEG_INFINITY, 0.75] {
+                let s = prng(0x61 + len as u64, len);
+                let mut want = s.clone();
+                let (wm, ws, wa) = fast::denom_twin(&mut want, m_old);
+                let mut got = s.clone();
+                // SAFETY: the tier's features are checked and `got` is this row's
+                // own piece of the score tile.
+                let (gm, gs, ga) = unsafe { fast::denom_zmm(&mut got, m_old) };
+                if wm.to_bits() != gm.to_bits()
+                    || ws.to_bits() != gs.to_bits()
+                    || wa.to_bits() != ga.to_bits()
+                {
+                    failures += 1;
+                }
+                for i in 0..len {
+                    if want[i].to_bits() != got[i].to_bits() {
+                        failures += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            failures, 0,
+            "{failures} fast denominators differ from the twin"
         );
     }
 

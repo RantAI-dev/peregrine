@@ -379,8 +379,12 @@ impl MatKernels {
     /// `benchmarks/results/bluefin-2026-11-12-s5.4f/` and
     /// `benchmarks/results/spark-arm-2026-11-12-s5.4h/`.
     ///
-    /// * **AVX-512** (unchanged by S5.4f: it cannot be measured on the AVX2 host):
-    ///   Q4_K and Q6_K.
+    /// * **AVX-512**: Q4_K, Q6_K and Q5_0. S5.4f could not measure this tier on its
+    ///   AVX2 host; X01 measured it on the HX370 (prompt widths 64/256/512, one and
+    ///   eight workers, a whole 2048-weight row and Qwen 2.5's padded 896-weight
+    ///   row). The form's `q8k_gemm_zmm` beats the exact `q5_08_gemm_zmm` by
+    ///   1.67–2.18× at one worker and 1.54–2.41× at eight — well over the bar.
+    ///   Q4_K and Q6_K keep S5.4f's set.
     /// * **AVX2**: Q6_K only. Q4_K's exact wide kernel is 1.26× the form's, and
     ///   Q5_0 is level at 2048 weights (1.00×) and 0.88× at Qwen 2.5's 896-wide
     ///   rows, where the form pays a padded fourth super-block — below the 1.10×
@@ -440,7 +444,15 @@ impl MatKernels {
         #[cfg(all(target_arch = "x86_64", feature = "fmt-kquant"))]
         {
             if crate::kqsimd::have_zmm512() {
-                return &[Format::Q4_K, Format::Q6_K];
+                // X01: the AVX-512 form wins on Q5_0 too (see the doc comment above).
+                #[cfg(feature = "fmt-legacy")]
+                {
+                    return &[Format::Q4_K, Format::Q6_K, Format::Q5_0];
+                }
+                #[cfg(not(feature = "fmt-legacy"))]
+                {
+                    return &[Format::Q4_K, Format::Q6_K];
+                }
             }
             if crate::kqsimd::have_avx2() {
                 return &[Format::Q6_K];

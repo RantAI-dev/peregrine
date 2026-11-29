@@ -188,7 +188,10 @@ fn check_mtp_draft(model: &Model, threads: usize) -> usize {
 /// asks of it.
 ///
 /// The proposal is written into a buffer the caller owns and reused, and the
-/// drafter keeps its own scratch: neither allocates per step.
+/// drafter keeps its own scratch: neither allocates per step. The fewest of three
+/// windows is taken like everywhere else: on macOS a pool worker may first park
+/// (and allocate its pthread cond object) inside one window, which is a one-off,
+/// not a per-step allocation.
 fn check_mtp_verify(model: &Arc<Model>, threads: usize) -> usize {
     use peregrine_core::draft::{Drafter, MtpDrafter, Proposal};
     let c = model.cfg;
@@ -207,7 +210,7 @@ fn check_mtp_verify(model: &Arc<Model>, threads: usize) -> usize {
     for pos in 0..8 {
         step(&mut drafter, &mut out, pos);
     }
-    allocations_during(|| {
+    allocations_steady(|| {
         for pos in 8..12 {
             step(&mut drafter, &mut out, pos);
         }

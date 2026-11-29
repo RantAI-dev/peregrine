@@ -15,11 +15,12 @@
 //! Every two-dimensional matrix of a format the tier's table selects
 //! ([`peregrine_kernels::table::MatKernels::q8k_uses_form`]), except the token
 //! embedding, which is gathered and never multiplied. On AVX2 that is Q6_K only;
-//! on AVX-512 Q4_K and Q6_K (unchanged by S5.4f); on a tier without a SIMD body,
-//! nothing, so the mode computes exactly what the exact engine computes. Q5_0 is
-//! in the form's set: aarch64's `dotprod`/`i8mm` caps select it (S5.4h, §5h),
-//! no x86 tier does (level with AVX2's exact kernel at 2048 weights and 0.88×
-//! at Qwen 2.5's 896-wide rows, §5g).
+//! on AVX-512 Q4_K, Q6_K and Q5_0 (X01 measured the last on the HX370 at 1.5–2.4×
+//! the exact kernel); on a tier without a SIMD body, nothing, so the mode computes
+//! exactly what the exact engine computes. Q5_0 is also in the form's set on
+//! aarch64's `dotprod`/`i8mm` caps (S5.4h, §5h); AVX2 still leaves it exact
+//! (level with AVX2's exact kernel at 2048 weights and 0.88× at Qwen 2.5's
+//! 896-wide rows, §5g).
 //!
 //! # Which rows
 //!

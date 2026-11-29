@@ -97,19 +97,45 @@ impl Qwen3Moe {
         for (li, l) in self.layers.iter().enumerate() {
             // ---- attention: Qwen3's, the dense family's own path ----
             if pending_resid {
-                peregrine_core::blocks::norm::resid_norm_rows(
-                    w,
-                    &l.attn.attn_norm,
-                    cfg.d_model,
-                    cfg.eps,
-                    &mut st.x,
-                    &st.xb2,
-                    &mut st.xb,
-                    &mut st.acts,
+                // T03's deferred residual and X05's Q/K/V q8 fill share one join;
+                // `attention_rows_no_norm_no_resid` reuses the prefilled kq.
+                let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                    &[&l.attn.wq, &l.attn.wk, &l.attn.wv],
+                    &st.acts[..nb],
                     nb,
-                    pool,
-                    stats,
                 );
+                if let Some(padded) = qkv_plan {
+                    peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
+                        w,
+                        &l.attn.attn_norm,
+                        cfg.d_model,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        &mut st.kq,
+                        cfg.d_model,
+                        padded,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                } else {
+                    peregrine_core::blocks::norm::resid_norm_rows(
+                        w,
+                        &l.attn.attn_norm,
+                        cfg.d_model,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                }
                 layer::attention_rows_no_norm_no_resid(
                     w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
                 );
@@ -185,7 +211,7 @@ impl Qwen3Moe {
                         &mut st.x,
                         cfg.d_model,
                         nb,
-                        peregrine_core::blocks::par::Sched::Static,
+                        peregrine_core::blocks::par::row_sched(nb, pool.width()),
                         |_wk, rows, xc| {
                             let base = rows.start * cfg.d_model;
                             for (i, x) in xc.iter_mut().enumerate() {

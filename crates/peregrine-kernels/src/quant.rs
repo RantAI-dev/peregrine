@@ -153,6 +153,11 @@ pub struct QuantAct {
     /// quantisation of the same row (S4.9a). Default on, so a bare `QuantAct` keeps
     /// the full layout every kernel table entry can be given.
     pub k_layout: bool,
+    /// Force the padded per-256 layout for a short row even on a tier whose kernel
+    /// table has no Q5_0 form. A model never sets this — the tier's kernel table
+    /// decides — but a test that exercises the interleaver directly can opt in
+    /// per row instead of depending on the tier or on a process-wide flag.
+    pub pad_k_layout: bool,
 }
 
 /// `PEREGRINE_TQ_SPAN` (16, 32, 64 or 128): values sharing one activation scale in the ternary layout.
@@ -211,6 +216,7 @@ impl QuantAct {
             keep_f32: false,
             quantize: true,
             k_layout: true,
+            pad_k_layout: false,
         }
     }
 
@@ -274,6 +280,19 @@ impl QuantAct {
         self.keep_f32 = src.keep_f32;
         self.quantize = src.quantize;
         self.k_layout = src.k_layout;
+        self.pad_k_layout = src.pad_k_layout;
+    }
+
+    /// Force (or release) the padded per-256 layout for a short row, whatever the
+    /// tier's kernel table says. See [`QuantAct::pad_k_layout`].
+    pub fn set_pad_k_layout(&mut self, on: bool) {
+        self.pad_k_layout = on;
+    }
+
+    /// Whether `fill` builds the padded per-256 layout for a row of `n` weights.
+    #[inline]
+    fn wants_pad_k_layout(&self, n: usize) -> bool {
+        self.pad_k_layout || pad_k_layout(n)
     }
 
     // the per-128 ternary layout. Same rounding as the 32-block path (round half away from zero,
@@ -533,7 +552,7 @@ impl QuantAct {
         self.dk.clear();
         self.bsums.clear();
         let mut codes = [0i8; 32];
-        if self.k_layout && (x.len().is_multiple_of(256) || pad_k_layout(x.len())) {
+        if self.k_layout && (x.len().is_multiple_of(256) || self.wants_pad_k_layout(x.len())) {
             let n_sb = x.len().div_ceil(256);
             for sb in 0..n_sb {
                 let lo = sb * 256;
@@ -599,7 +618,7 @@ impl QuantAct {
         self.dk.clear();
         self.bsums.clear();
         let mut codes = [0i8; 32];
-        if self.k_layout && (x.len().is_multiple_of(256) || pad_k_layout(x.len())) {
+        if self.k_layout && (x.len().is_multiple_of(256) || self.wants_pad_k_layout(x.len())) {
             let n_sb = x.len().div_ceil(256);
             for sb in 0..n_sb {
                 let lo = sb * 256;
@@ -813,7 +832,7 @@ impl QuantAct {
         self.dk.clear();
         self.bsums.clear();
 
-        if self.k_layout && (x.len().is_multiple_of(256) || pad_k_layout(x.len())) {
+        if self.k_layout && (x.len().is_multiple_of(256) || self.wants_pad_k_layout(x.len())) {
             let n_sb = x.len().div_ceil(256);
             for sb in 0..n_sb {
                 let lo = sb * 256;
@@ -2297,6 +2316,7 @@ mod tests {
             src.prompt = true;
             src.quantize = false;
             src.k_layout = false;
+            src.set_pad_k_layout(true);
 
             // The destination starts with the opposite flags: they must all be overwritten.
             let mut dst = QuantAct::with_capacity(n);
@@ -2304,6 +2324,7 @@ mod tests {
             dst.prompt = false;
             dst.quantize = true;
             dst.k_layout = true;
+            dst.set_pad_k_layout(false);
             dst.copy_from(&src);
 
             assert_eq!(dst.n, src.n, "n");
@@ -2333,6 +2354,7 @@ mod tests {
             assert_eq!(dst.prompt, src.prompt, "prompt");
             assert_eq!(dst.quantize, src.quantize, "quantize");
             assert_eq!(dst.k_layout, src.k_layout, "k_layout");
+            assert_eq!(dst.pad_k_layout, src.pad_k_layout, "pad_k_layout");
         }
     }
 

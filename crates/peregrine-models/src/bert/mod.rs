@@ -621,6 +621,53 @@ fn add_bias(out: &mut [f32], dim: usize, nb: usize, bias: &[f32]) {
     }
 }
 
+/// `out[row][i] = (out[row][i] + bias[i]) + residual[row][i]` over the pool
+/// (`S4.9r`): rows are independent, so which thread computes a row cannot change its
+/// bits. The bias walk and the residual walk are the same memory (S4.9h); a projection
+/// whose bias is all zero skips the bias add, as [`add_bias`] does, so a `-0.0` stays.
+///
+/// Kept with X05's dynamic row scheduling even though this branch's T03 fused
+/// `resid_layer_norm_rows_fill` now performs the add at those call sites.
+#[allow(dead_code)]
+fn add_bias_residual_par(
+    pool: &Pool,
+    stats: &mut StepStats,
+    out: &mut [f32],
+    residual: &mut [f32],
+    bias: &[f32],
+    dim: usize,
+    nb: usize,
+) {
+    let parallel = nb >= peregrine_core::blocks::ROW_PARALLEL && pool.width() > 1;
+    let has_bias = !bias.iter().all(|&b| b == 0.0);
+    peregrine_core::blocks::par::for_row_chunks_2(
+        pool,
+        parallel,
+        out,
+        dim,
+        residual,
+        dim,
+        nb,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
+        |_wk, _rows, oc, rc| {
+            if has_bias {
+                for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
+                    for ((o, &b), &r) in row.iter_mut().zip(bias).zip(res) {
+                        *o = (*o + b) + r;
+                    }
+                }
+            } else {
+                for (o, &r) in oc.iter_mut().zip(rc.iter()) {
+                    *o += r;
+                }
+            }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
 /// The q/k/v prologue of one layer in one pool task (`S4.9r`): each row takes its
 /// projection's bias, and the query row its `1/√head_dim` scale — the same two
 /// operations on the same values, row by row, as the serial walk it replaces.
@@ -656,7 +703,7 @@ fn qkv_prologue(
         v,
         kvd,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, qc, kc, vc| {
             for row in qc.chunks_mut(qd) {
                 if has_bq {
@@ -721,7 +768,7 @@ fn layer_norm_rows_fill(
         acts,
         1,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, xc, oc, ac| {
             let n = oc.len() / dim;
             peregrine_core::vmath::layer_norm_rows(xc, w, b, eps, dim, n, oc);
@@ -758,7 +805,7 @@ fn bias_gelu_fill(
         acts,
         1,
         nb,
-        peregrine_core::blocks::par::Sched::Static,
+        peregrine_core::blocks::par::row_sched(nb, pool.width()),
         |_wk, _rows, hc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let row = &mut hc[i * dim..(i + 1) * dim];

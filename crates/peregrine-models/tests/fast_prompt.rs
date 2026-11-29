@@ -3,9 +3,9 @@
 //!
 //! With the option on, a *prompt* row's weights are read from an 8-bit form built
 //! at load (one scale per 256-weight super-block) for the formats whose form's
-//! kernel beats this tier's exact kernel (`MatKernels::q8k_uses_form`: Q4_K and
-//! Q6_K on AVX-512, Q6_K on AVX2, Q4_K/Q6_K and — since S5.4h — Q5_0 on aarch64's
-//! `dotprod`/`i8mm` caps, none on a scalar tier), while a *generated* row,
+//! kernel beats this tier's exact kernel (`MatKernels::q8k_uses_form`: Q4_K, Q6_K
+//! and — since X01 — Q5_0 on AVX-512, Q6_K on AVX2, Q4_K/Q6_K and — since S5.4h —
+//! Q5_0 on aarch64's `dotprod`/`i8mm` caps, none on a scalar tier), while a *generated* row,
 //! an embedding, a rerank and a decision keep the exact kernels
 //! (`docs/design/s5.4-fast-prompt.md` §3). This file pins each part of that:
 //!
@@ -34,11 +34,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::models::{write_dense, Dense};
 
-/// The formats the tier's table gives an 8-bit form (S5.4f, S5.4h). On AVX2 that is
-/// Q6_K alone; on AVX-512 Q4_K and Q6_K; on aarch64 Q4_K and Q6_K on every cap and
-/// Q5_0 where the multiply is a NEON body; on a tier with no SIMD body, none, so
-/// these tests have nothing to check there (the synthetic goldens assert the
-/// no-op).
+/// The formats the tier's table gives an 8-bit form (S5.4f, S5.4h, X01). On AVX2
+/// that is Q6_K alone; on AVX-512 Q4_K, Q6_K and Q5_0; on aarch64 Q4_K and Q6_K on
+/// every cap and Q5_0 where the multiply is a NEON body; on a tier with no SIMD
+/// body, none, so these tests have nothing to check there (the synthetic goldens
+/// assert the no-op).
 fn form_formats() -> Vec<Format> {
     [Format::Q4_K, Format::Q6_K, Format::Q5_0]
         .into_iter()

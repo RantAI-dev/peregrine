@@ -1,6 +1,8 @@
 //! Root-mean-square normalisation blocks.
 
-use crate::blocks::par::{for_row_chunks, for_row_chunks_2, for_row_chunks_3, Sched};
+use crate::blocks::par::{
+    for_q8_prefill_groups, for_row_chunks, for_row_chunks_2, for_row_chunks_3, row_sched, Disjoint,
+};
 use crate::blocks::ROW_PARALLEL;
 use crate::gguf::{f16, Format, TensorInfo};
 use crate::model::{StepStats, Weights};
@@ -93,7 +95,7 @@ pub fn norm_rows_f32(
         xb,
         d,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, xb_chunk| {
             for (i, b) in rows.enumerate() {
                 let out = &mut xb_chunk[i * d..(i + 1) * d];
@@ -136,7 +138,7 @@ pub fn norm_rows(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, xb_chunk, acts_chunk| {
             for (i, b) in rows.enumerate() {
                 let out = &mut xb_chunk[i * d..(i + 1) * d];
@@ -192,7 +194,7 @@ pub fn resid_norm_rows(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, x_chunk, xb_chunk, acts_chunk| {
             for (i, b) in rows.enumerate() {
                 let row = &mut x_chunk[i * d..(i + 1) * d];
@@ -208,6 +210,116 @@ pub fn resid_norm_rows(
                 });
                 crate::prof::time(crate::prof::Slot::Quant, || acts_chunk[i].fill(out));
             }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+    stats.bytes_weights += weight.bytes();
+}
+
+/// [`norm_rows`] with the 8-bit form's four-row groups interleaved in the same
+/// join (X05 B). On a fast-prompt pass whose next matmul group reads only the
+/// 8-bit form, the caller has already asked [`crate::blocks::linear::q8_prefill_plan`];
+/// this builds exactly the buffer `fill_form` would have built, without the second
+/// fork–join, and keeps each group's quantised rows in L1 while they are copied.
+#[allow(clippy::too_many_arguments)]
+pub fn norm_rows_q8_prefill(
+    w: &Weights,
+    weight: &TensorInfo,
+    d_model: usize,
+    eps: f32,
+    x: &[f32],
+    xb: &mut [f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let d = d_model;
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        xb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |b, a, out| {
+            crate::prof::time(crate::prof::Slot::Norm, || {
+                rmsnorm_into(w, weight, eps, &x[b * d..(b + 1) * d], out)
+            });
+            crate::prof::time(crate::prof::Slot::Quant, || a.fill(out));
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+    stats.bytes_weights += weight.bytes();
+}
+
+/// [`resid_norm_rows`] and [`norm_rows_q8_prefill`] combined for the fast-prompt
+/// path: the residual add, the RMSNorm and the 8-bit group fill share one
+/// fork–join (T03 + X05 B). Bit-identical to the separate residual add followed by
+/// `norm_rows_q8_prefill`: the add is in `x`'s element order, and the norm and the
+/// quantisation are the very same calls those functions make.
+#[allow(clippy::too_many_arguments)]
+pub fn resid_norm_rows_q8_prefill(
+    w: &Weights,
+    weight: &TensorInfo,
+    d_model: usize,
+    eps: f32,
+    x: &mut [f32],
+    resid: &[f32],
+    xb: &mut [f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let d = d_model;
+    assert!(x.len() >= nb * n, "the residual rows are too short");
+    assert!(resid.len() >= nb * d, "the addend rows are too short");
+    assert!(xb.len() >= nb * n, "the norm rows are too short");
+    assert!(acts.len() >= nb, "the activation rows are too short");
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    // The driver hands row `b` of `x` exclusively to one closure call; the same
+    // call owns row `b` of `xb`. `Disjoint` is Sync, so this stays inside the
+    // project's checked-disjoint abstraction instead of bespoke raw pointers.
+    let xb_d = Disjoint::new(&mut xb[..nb * n]);
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        x,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |b, a, xrow| {
+            crate::prof::time(crate::prof::Slot::Resid, || {
+                for (v, r) in xrow.iter_mut().zip(&resid[b * d..(b + 1) * d]) {
+                    *v += *r;
+                }
+            });
+            // SAFETY: `for_q8_prefill_groups` gives this call exclusive ownership of
+            // row `b` of `x`; the `n` elements of row `b` of `xb` are disjoint from
+            // every other row's, and the asserts above bound `b * n + n` by `xb.len()`.
+            let xb_row = unsafe { xb_d.chunk(b * n, n) };
+            crate::prof::time(crate::prof::Slot::Norm, || {
+                rmsnorm_into(w, weight, eps, xrow, xb_row)
+            });
+            crate::prof::time(crate::prof::Slot::Quant, || a.fill(xb_row));
         },
     );
     if parallel {
@@ -247,7 +359,7 @@ pub fn resid_norm_rows_nobias(
         out,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, x_chunk, out_chunk| {
             let n = rows.len();
             for (i, b) in rows.enumerate() {
@@ -308,7 +420,7 @@ pub fn resid_layer_norm_rows_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, xc, oc, ac| {
             let base = rows.start * dim;
             let end = rows.end * dim;
@@ -332,6 +444,39 @@ pub fn resid_layer_norm_rows_fill(
             for (i, a) in ac.iter_mut().enumerate() {
                 a.fill(&oc[i * dim..(i + 1) * dim]);
             }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+/// The attention-output quantisation of `layer::attention_rows`, fused with the
+/// same q8 fill (X05 B). No norm here: the attention has already written `xb`.
+#[allow(clippy::too_many_arguments)]
+pub fn quant_rows_q8_prefill(
+    xb: &mut [f32],
+    acts: &mut [QuantAct],
+    kq: &mut peregrine_kernels::kq::KqActs,
+    n: usize,
+    padded: bool,
+    nb: usize,
+    pool: &Pool,
+    stats: &mut StepStats,
+) {
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_q8_prefill_groups(
+        pool,
+        parallel,
+        acts,
+        kq,
+        xb,
+        nb,
+        n,
+        padded,
+        crate::blocks::par::row_sched_group4(nb, pool.width()),
+        |_b, a, out| {
+            crate::prof::time(crate::prof::Slot::Quant, || a.fill(out));
         },
     );
     if parallel {
@@ -445,7 +590,7 @@ mod tests {
                     &mut x_ref,
                     d,
                     nb,
-                    Sched::Static,
+                    row_sched(nb, pool.width()),
                     |_wk, rows, xc| {
                         let base = rows.start * d;
                         for (i, v) in xc.iter_mut().enumerate() {
@@ -561,7 +706,7 @@ mod tests {
                         &mut acts_ref,
                         1,
                         nb,
-                        Sched::Static,
+                        row_sched(nb, pool.width()),
                         |_wk, rows, oc, ac| {
                             let n = rows.len();
                             crate::vmath::layer_norm_rows(
@@ -652,7 +797,7 @@ mod tests {
                     &mut out_ref,
                     d,
                     nb,
-                    Sched::Static,
+                    row_sched(nb, pool.width()),
                     |_wk, rows, oc| {
                         let n = rows.len();
                         crate::vmath::layer_norm_rows_nobias(
@@ -699,6 +844,119 @@ mod tests {
                     st_fused.barriers, st_ref.barriers,
                     "barriers, nb={nb}, threads={threads}"
                 );
+            }
+        }
+    }
+
+    /// Fusing T03's residual add into X05's quantise-to-q8 fill must leave every
+    /// byte of the residual stream, the normalised rows, the activations and the
+    /// interleaved 8-bit groups exactly as the two passes produced them.
+    #[test]
+    fn resid_norm_rows_q8_prefill_is_bit_identical() {
+        let mut seed = 0x0bad_f00d_cafe_1234u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for d in [64usize, 256] {
+            let (w, weight, _path) = norm_weights(d);
+            for nb in [1usize, 3, 4, 5, 16] {
+                let x: Vec<f32> = (0..nb * d)
+                    .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
+                    .collect();
+                let resid: Vec<f32> = (0..nb * d)
+                    .map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0)
+                    .collect();
+                for padded in [false, true] {
+                    // A width inside a super-block needs the padded layout.
+                    if padded || d.is_multiple_of(256) {
+                        let mk_acts = || {
+                            (0..nb)
+                                .map(|_| {
+                                    let mut a = QuantAct::with_capacity(d);
+                                    a.set_k_layout(true);
+                                    a.set_pad_k_layout(padded);
+                                    a.prompt = true;
+                                    a
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        for threads in [1usize, 4] {
+                            let pool = Pool::new(threads);
+
+                            // Reference: the standalone residual add followed by X05's
+                            // fused norm + q8 fill.
+                            let mut x_ref = x.clone();
+                            for (v, r) in x_ref.iter_mut().zip(&resid) {
+                                *v += *r;
+                            }
+                            let mut xb_ref = vec![0.0f32; nb * d];
+                            let mut acts_ref = mk_acts();
+                            let mut kq_ref = peregrine_kernels::kq::KqActs::default();
+                            norm_rows_q8_prefill(
+                                &w,
+                                &weight,
+                                d,
+                                1e-5,
+                                &x_ref,
+                                &mut xb_ref,
+                                &mut acts_ref,
+                                &mut kq_ref,
+                                d,
+                                padded,
+                                nb,
+                                &pool,
+                                &mut StepStats::default(),
+                            );
+
+                            // Fused: one barrier does the add, the norm and the q8 fill.
+                            let mut x_fused = x.clone();
+                            let mut xb_fused = vec![0.0f32; nb * d];
+                            let mut acts_fused = mk_acts();
+                            let mut kq_fused = peregrine_kernels::kq::KqActs::default();
+                            resid_norm_rows_q8_prefill(
+                                &w,
+                                &weight,
+                                d,
+                                1e-5,
+                                &mut x_fused,
+                                &resid,
+                                &mut xb_fused,
+                                &mut acts_fused,
+                                &mut kq_fused,
+                                d,
+                                padded,
+                                nb,
+                                &pool,
+                                &mut StepStats::default(),
+                            );
+
+                            let bits =
+                                |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+                            assert_eq!(bits(&x_fused), bits(&x_ref), "x nb={nb} t={threads}");
+                            assert_eq!(bits(&xb_fused), bits(&xb_ref), "xb nb={nb} t={threads}");
+                            for b in 0..nb {
+                                assert_eq!(
+                                    act_bits(&acts_fused[b]),
+                                    act_bits(&acts_ref[b]),
+                                    "acts b={b}"
+                                );
+                            }
+                            assert_eq!(kq_fused.q, kq_ref.q, "q8 codes nb={nb} t={threads}");
+                            assert_eq!(
+                                bits(&kq_fused.d),
+                                bits(&kq_ref.d),
+                                "q8 scales nb={nb} t={threads}"
+                            );
+                            assert_eq!(
+                                kq_fused.sum256, kq_ref.sum256,
+                                "q8 sums nb={nb} t={threads}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

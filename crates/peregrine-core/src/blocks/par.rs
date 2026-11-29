@@ -18,6 +18,7 @@
 use crate::attn;
 use crate::pool::Pool;
 use crate::quant::QuantAct;
+use peregrine_kernels::kq::{self, fill_group_q8_only_rows, ACT_GROUP};
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -189,6 +190,137 @@ fn claim_rows(rows: usize, width: usize, align: usize) -> usize {
     let align = align.max(1);
     let want = (rows / (width.max(1) * 4)).max(1);
     want.div_ceil(align).max(1) * align
+}
+
+/// Scheduling for an elementwise row pass (X05 A).
+///
+/// On a hybrid core (Zen 5 + Zen 5c) equal contiguous shares make the four fast
+/// cores finish early and sit in the join. When the row option is on and the pass
+/// has at least two rows per worker, workers claim small chunks from a counter
+/// instead; a row's result never depends on which worker computed it. Short passes
+/// keep the static partition, whose claim would cost more than the tail it saves.
+#[inline]
+pub fn row_sched(nb: usize, workers: usize) -> Sched {
+    use std::sync::OnceLock;
+    static D: OnceLock<bool> = OnceLock::new();
+    let dynamic = *D.get_or_init(|| crate::options::get().dynamic_rows);
+    if dynamic && workers > 1 && nb >= workers * 2 {
+        Sched::Dynamic((nb / (workers * 4)).clamp(1, 16))
+    } else {
+        Sched::Static
+    }
+}
+
+/// [`row_sched`] for the four-row groups of a fused quantise + q8 fill (X05 B).
+/// The chunk is a whole number of groups, so a claimed unit always contains a
+/// complete group and the interleaver can write it without touching another's.
+#[inline]
+pub fn row_sched_group4(nb: usize, workers: usize) -> Sched {
+    use std::sync::OnceLock;
+    static D: OnceLock<bool> = OnceLock::new();
+    let dynamic = *D.get_or_init(|| crate::options::get().dynamic_rows);
+    if dynamic && workers > 1 && nb >= workers * 2 {
+        let chunk = (nb.div_ceil(workers * 4)).div_ceil(4).clamp(1, 4) * 4;
+        Sched::Dynamic(chunk)
+    } else {
+        Sched::Static
+    }
+}
+
+/// Quantise the rows of one pass and interleave each four-row group into the 8-bit
+/// form *in the same fork–join* (X05 B).
+///
+/// The caller sizes `kq` through this driver, not through `KqActs::fill`, because
+/// `fill_group_q8_only_rows` needs only the group's four hot rows. `quant(b, a, out)`
+/// gets row `b` of the caller's float scratch (`out`, stride `n`) and must write
+/// activation `b` exactly as the unfused `norm_rows` / `swiglu_rows` / quant pass
+/// would; the driver adds nothing to that arithmetic and keeps all of its raw
+/// slice construction here, in the `Disjoint` driver.
+#[allow(clippy::too_many_arguments)]
+pub fn for_q8_prefill_groups<F>(
+    pool: &Pool,
+    parallel: bool,
+    acts: &mut [QuantAct],
+    kq: &mut kq::KqActs,
+    out: &mut [f32],
+    nb: usize,
+    n: usize,
+    padded: bool,
+    sched: Sched,
+    quant: F,
+) where
+    F: Fn(usize, &mut QuantAct, &mut [f32]) + Sync,
+{
+    if nb == 0 {
+        return;
+    }
+    assert!(
+        nb <= acts.len(),
+        "batch exceeds the activations it was given"
+    );
+    assert!(out.len() >= nb * n, "fused pass out of float scratch");
+    kq.size_for_q8_only_dims(nb, n, padded);
+    let n_sb = kq.n_sb;
+    let groups = nb.div_ceil(ACT_GROUP);
+
+    let ov = Disjoint::new(&mut out[..nb * n]);
+    let aw = Disjoint::new(acts);
+    let q = Disjoint::new(kq.q.as_mut_slice());
+    let d = Disjoint::new(kq.d.as_mut_slice());
+    let sums = Disjoint::new(kq.sum256.as_mut_slice());
+
+    let run_groups = |g0: usize, g1: usize| {
+        for g in g0..g1 {
+            let b0 = g * ACT_GROUP;
+            let b1 = (b0 + ACT_GROUP).min(nb);
+            // SAFETY: the four rows of group `g` are claimed once, by the worker
+            // that took this group; no other worker writes them.
+            let rows = unsafe { aw.chunk(b0, b1 - b0) };
+            for (i, b) in (b0..b1).enumerate() {
+                // SAFETY: row `b` of the float scratch belongs to this group,
+                // claimed by this worker only.
+                let out_row = unsafe { ov.chunk(b * n, n) };
+                quant(b, &mut rows[i], out_row);
+            }
+            // SAFETY: group `g`'s ranges in q, d and sum256 are disjoint from
+            // those of every other group in this fill, and the slices do not
+            // outlive this worker's processing of the group.
+            let (qg, dg, sg) = unsafe {
+                (
+                    q.chunk(g * n_sb * 1024, n_sb * 1024),
+                    d.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP),
+                    sums.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP),
+                )
+            };
+            fill_group_q8_only_rows(qg, dg, sg, rows, n_sb);
+        }
+    };
+
+    if !parallel || pool.width() <= 1 {
+        run_groups(0, groups);
+        return;
+    }
+    if let Sched::Dynamic(c) = sched {
+        // `row_sched_group4` gives a chunk in *rows*, rounded to whole groups;
+        // claim that many four-row groups. A chunk of one or two groups keeps
+        // the twelve workers busy instead of letting the fast ones take all of
+        // a coarse eight-group claim while the slow ones get none.
+        let c = (c / ACT_GROUP).clamp(1, 4);
+        let next = AtomicUsize::new(0);
+        pool.run(|_wk, _nw| loop {
+            let g0 = next.fetch_add(c, Ordering::Relaxed);
+            if g0 >= groups {
+                break;
+            }
+            let g1 = (g0 + c).min(groups);
+            run_groups(g0, g1);
+        });
+    } else {
+        pool.run(|wk, nw| {
+            let (g0, g1) = crate::pool::share(groups, wk, nw);
+            run_groups(g0, g1);
+        });
+    }
 }
 
 /// Carve disjoint row ranges of `buf` across worker threads.

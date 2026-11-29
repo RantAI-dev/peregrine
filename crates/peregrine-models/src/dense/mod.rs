@@ -789,7 +789,7 @@ impl Dense {
                     &mut st.q,
                     qd,
                     nb,
-                    peregrine_core::blocks::par::Sched::Static,
+                    peregrine_core::blocks::par::row_sched(nb, pool.width()),
                     |_wk, rows, q| {
                         for (i, r) in rows.enumerate() {
                             if let Some(&pos) = positions.get(r) {
@@ -1095,19 +1095,45 @@ impl Architecture for Dense {
         for (li, l) in self.layers.iter().enumerate() {
             // ---- attention ----
             if pending_resid {
-                peregrine_core::blocks::norm::resid_norm_rows(
-                    w,
-                    &l.attn.attn_norm,
-                    cfg.d_model,
-                    cfg.eps,
-                    &mut st.x,
-                    &st.xb2,
-                    &mut st.xb,
-                    &mut st.acts,
+                // T03's deferred residual and X05's Q/K/V q8 fill share one join;
+                // `attention_rows_no_norm_no_resid` reuses the prefilled kq.
+                let qkv_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                    &[&l.attn.wq, &l.attn.wk, &l.attn.wv],
+                    &st.acts[..nb],
                     nb,
-                    pool,
-                    stats,
                 );
+                if let Some(padded) = qkv_plan {
+                    peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
+                        w,
+                        &l.attn.attn_norm,
+                        cfg.d_model,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        &mut st.kq,
+                        cfg.d_model,
+                        padded,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                } else {
+                    peregrine_core::blocks::norm::resid_norm_rows(
+                        w,
+                        &l.attn.attn_norm,
+                        cfg.d_model,
+                        cfg.eps,
+                        &mut st.x,
+                        &st.xb2,
+                        &mut st.xb,
+                        &mut st.acts,
+                        nb,
+                        pool,
+                        stats,
+                    );
+                }
                 layer::attention_rows_no_norm_no_resid(
                     w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
                 );
@@ -1119,19 +1145,48 @@ impl Architecture for Dense {
             pending_resid = false;
 
             // ---- feed-forward: the post-attention residual and the norm share one pass ----
-            peregrine_core::blocks::norm::resid_norm_rows(
-                w,
-                &l.ffn_norm,
-                cfg.d_model,
-                cfg.eps,
-                &mut st.x,
-                &st.xb2,
-                &mut st.xb,
-                &mut st.acts,
+            // Gate/up reads only the 8-bit form on a fast-prompt pass: T03's
+            // residual add, the norm and X05's q8 interleave share one join.
+            // Other passes keep T03's fused residual + norm without a q8 fill.
+            let gate_plan = peregrine_core::blocks::linear::q8_prefill_plan(
+                &[&l.gate, &l.up],
+                &st.acts[..nb],
                 nb,
-                pool,
-                stats,
             );
+            let mut gate_ready = false;
+            if let Some(padded) = gate_plan {
+                peregrine_core::blocks::norm::resid_norm_rows_q8_prefill(
+                    w,
+                    &l.ffn_norm,
+                    cfg.d_model,
+                    cfg.eps,
+                    &mut st.x,
+                    &st.xb2,
+                    &mut st.xb,
+                    &mut st.acts,
+                    &mut st.kq,
+                    cfg.d_model,
+                    padded,
+                    nb,
+                    pool,
+                    stats,
+                );
+                gate_ready = true;
+            } else {
+                peregrine_core::blocks::norm::resid_norm_rows(
+                    w,
+                    &l.ffn_norm,
+                    cfg.d_model,
+                    cfg.eps,
+                    &mut st.x,
+                    &st.xb2,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
                 let lbt = Disjoint::new(&mut st.lb_t);
@@ -1147,33 +1202,73 @@ impl Architecture for Dense {
                     },
                 ];
                 peregrine_core::prof::time(peregrine_core::prof::Slot::GateUp, || {
-                    peregrine_core::blocks::linear::linear_group(
-                        w,
-                        w.lb(),
-                        &jobs,
-                        acts,
-                        &st.xb,
-                        cfg.d_model,
+                    if gate_ready {
+                        peregrine_core::blocks::linear::linear_group_kq_ready(
+                            w,
+                            w.lb(),
+                            &jobs,
+                            acts,
+                            &st.xb,
+                            cfg.d_model,
+                            nb,
+                            lbx,
+                            lbt,
+                            pool,
+                            stats,
+                            &mut st.kq,
+                        )
+                    } else {
+                        peregrine_core::blocks::linear::linear_group(
+                            w,
+                            w.lb(),
+                            &jobs,
+                            acts,
+                            &st.xb,
+                            cfg.d_model,
+                            nb,
+                            lbx,
+                            lbt,
+                            pool,
+                            stats,
+                            &mut st.kq,
+                        )
+                    }
+                });
+            }
+            // The down projection reads only the 8-bit form on a fast-prompt pass:
+            // interleave its groups while the SwiGLU rows are still in L1 (X05).
+            let down_plan =
+                peregrine_core::blocks::linear::q8_prefill_plan(&[&l.down], &st.acts[..nb], nb);
+            let mut down_ready = false;
+            if let Some(padded) = down_plan {
+                peregrine_core::prof::time(peregrine_core::prof::Slot::Swiglu, || {
+                    peregrine_core::blocks::ffn::swiglu_rows_q8_prefill(
+                        cfg.n_ff,
+                        &mut st.hb,
+                        &st.hb2,
+                        &mut st.acts,
+                        &mut st.kq,
+                        cfg.n_ff,
+                        padded,
                         nb,
-                        lbx,
-                        lbt,
                         pool,
                         stats,
-                        &mut st.kq,
+                    )
+                });
+                down_ready = true;
+            } else {
+                peregrine_core::prof::time(peregrine_core::prof::Slot::Swiglu, || {
+                    peregrine_core::blocks::ffn::swiglu_rows(
+                        cfg.n_ff,
+                        &mut st.hb,
+                        &st.hb2,
+                        &mut st.acts,
+                        nb,
+                        pool,
+                        stats,
                     )
                 });
             }
-            peregrine_core::prof::time(peregrine_core::prof::Slot::Swiglu, || {
-                peregrine_core::blocks::ffn::swiglu_rows(
-                    cfg.n_ff,
-                    &mut st.hb,
-                    &st.hb2,
-                    &mut st.acts,
-                    nb,
-                    pool,
-                    stats,
-                )
-            });
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
                 let lbt = Disjoint::new(&mut st.lb_t);
@@ -1183,20 +1278,37 @@ impl Architecture for Dense {
                     out: Disjoint::new(&mut st.xb2),
                 }];
                 peregrine_core::prof::time(peregrine_core::prof::Slot::Down, || {
-                    peregrine_core::blocks::linear::linear_group(
-                        w,
-                        w.lb(),
-                        &jobs,
-                        acts,
-                        &st.hb,
-                        cfg.n_ff,
-                        nb,
-                        lbx,
-                        lbt,
-                        pool,
-                        stats,
-                        &mut st.kq,
-                    )
+                    if down_ready {
+                        peregrine_core::blocks::linear::linear_group_kq_ready(
+                            w,
+                            w.lb(),
+                            &jobs,
+                            acts,
+                            &st.hb,
+                            cfg.n_ff,
+                            nb,
+                            lbx,
+                            lbt,
+                            pool,
+                            stats,
+                            &mut st.kq,
+                        )
+                    } else {
+                        peregrine_core::blocks::linear::linear_group(
+                            w,
+                            w.lb(),
+                            &jobs,
+                            acts,
+                            &st.hb,
+                            cfg.n_ff,
+                            nb,
+                            lbx,
+                            lbt,
+                            pool,
+                            stats,
+                            &mut st.kq,
+                        )
+                    }
                 });
             }
             if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
@@ -1213,7 +1325,7 @@ impl Architecture for Dense {
                         &mut st.x,
                         cfg.d_model,
                         nb,
-                        peregrine_core::blocks::par::Sched::Static,
+                        peregrine_core::blocks::par::row_sched(nb, pool.width()),
                         |_wk, rows, xc| {
                             let base = rows.start * cfg.d_model;
                             for (i, x) in xc.iter_mut().enumerate() {

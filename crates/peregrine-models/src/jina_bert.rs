@@ -24,7 +24,7 @@
 use std::time::Instant;
 
 use peregrine_core::arch::{ActLayout, Architecture, Causality, Family, Loaded};
-use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, Sched};
+use peregrine_core::blocks::par::{for_row_chunks_2, for_row_chunks_3, row_sched};
 use peregrine_core::blocks::ROW_PARALLEL;
 use peregrine_core::gguf::{Gguf, TensorInfo};
 use peregrine_core::model::{Config, Linear, State, StepStats, TileStore, Weights};
@@ -430,7 +430,7 @@ fn norm_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, xc, oc, ac| {
             let n = oc.len() / dim;
             vmath::layer_norm_rows(xc, w, b, eps, dim, n, oc);
@@ -461,7 +461,7 @@ fn fill_acts(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let r = rows.start + i;
@@ -494,7 +494,7 @@ fn gelu_gate_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, rows, gc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let r = rows.start + i;
@@ -532,7 +532,7 @@ fn gelu_fused_fill(
         acts,
         1,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, uc, hc, ac| {
             for (i, a) in ac.iter_mut().enumerate() {
                 let row = &mut uc[i * 2 * n_ff..(i + 1) * 2 * n_ff];
@@ -568,7 +568,7 @@ fn add_bias_par(
         out,
         dim,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, oc| {
             for row in oc.chunks_mut(dim) {
                 for (o, &b) in row.iter_mut().zip(bias) {
@@ -615,7 +615,7 @@ fn add_bias3_par(
         v,
         kvd,
         nb,
-        Sched::Static,
+        row_sched(nb, pool.width()),
         |_wk, _rows, qc, kc, vc| {
             if has_q {
                 for row in qc.chunks_mut(qd) {
@@ -637,6 +637,80 @@ fn add_bias3_par(
                         *o += b;
                     }
                 }
+            }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+/// [`add_bias_residual`] over the pool (S4.9u): the bias walk and the residual walk of
+/// one row stay on one worker, and the operation order (`(o + b) + r`) is unchanged.
+#[allow(dead_code)] // T03's resid_layer_norm_rows_fill performs the add at the call sites now.
+fn add_bias_residual_par(
+    pool: &Pool,
+    stats: &mut StepStats,
+    out: &mut [f32],
+    residual: &mut [f32],
+    bias: &[f32],
+    dim: usize,
+    nb: usize,
+) {
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    let has_bias = !bias.iter().all(|&b| b == 0.0);
+    for_row_chunks_2(
+        pool,
+        parallel,
+        out,
+        dim,
+        residual,
+        dim,
+        nb,
+        row_sched(nb, pool.width()),
+        |_wk, _rows, oc, rc| {
+            if has_bias {
+                for (row, res) in oc.chunks_mut(dim).zip(rc.chunks_exact(dim)) {
+                    for ((o, &b), &r) in row.iter_mut().zip(bias).zip(res) {
+                        *o = (*o + b) + r;
+                    }
+                }
+            } else {
+                for (o, &r) in oc.iter_mut().zip(rc.iter()) {
+                    *o += r;
+                }
+            }
+        },
+    );
+    if parallel {
+        stats.barriers += 1;
+    }
+}
+
+/// `out[row][i] += residual[row][i]` over the pool (S4.9u), for the optional second
+/// residual (`attn_norm_2`) this family's code path can carry.
+#[allow(dead_code)] // T03's resid_norm_rows_nobias performs the add at the call sites now.
+fn add_residual_par(
+    pool: &Pool,
+    stats: &mut StepStats,
+    out: &mut [f32],
+    residual: &mut [f32],
+    dim: usize,
+    nb: usize,
+) {
+    let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
+    for_row_chunks_2(
+        pool,
+        parallel,
+        out,
+        dim,
+        residual,
+        dim,
+        nb,
+        row_sched(nb, pool.width()),
+        |_wk, _rows, oc, rc| {
+            for (o, &r) in oc.iter_mut().zip(rc.iter()) {
+                *o += r;
             }
         },
     );
