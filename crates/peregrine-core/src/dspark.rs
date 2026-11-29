@@ -1105,57 +1105,68 @@ impl Drafter {
                 nwin,
                 wins,
                 crate::blocks::par::Sched::Static,
-                |wk, _, window| {
-                    let (lo, hi) = share(b * c.n_kv_head, wk, wins);
-                    let (s, window) = window.split_at_mut(gqa * n_keys);
-                    let (acc, window) = window.split_at_mut(gqa * hd);
-                    let (den, mx) = window.split_at_mut(gqa);
-                    for t in lo..hi {
-                        let (i, kvh) = (t / c.n_kv_head, t % c.n_kv_head);
-                        let at = kvh * hd;
-                        for j in 0..gqa {
-                            mx[j] = f32::NEG_INFINITY;
-                        }
-                        for p in 0..n_keys {
-                            let ksrc: &[f32] = if p < off {
-                                &kc_dec[kvh * per_head + p * hd..kvh * per_head + (p + 1) * hd]
-                            } else {
-                                &kb_ref[(p - off) * kvd + at..(p - off) * kvd + at + hd]
-                            };
+                |_wk, urange, chunk| {
+                    for (j, u) in urange.enumerate() {
+                        // The task share belongs to the claimed window's index,
+                        // not to the worker that claimed it: under a stalled pool
+                        // one worker may claim several windows and a descheduled
+                        // worker's window may be claimed by another. Deriving the
+                        // share from `wk` left tasks uncomputed (and made the
+                        // proposal depend on the scheduler — the scalar tier's
+                        // CI failure). Every window index is claimed once, so the
+                        // shares still partition all (row, KV head) tasks.
+                        let (lo, hi) = share(b * c.n_kv_head, u, wins);
+                        let window = &mut chunk[j * nwin..(j + 1) * nwin];
+                        let (s, window) = window.split_at_mut(gqa * n_keys);
+                        let (acc, window) = window.split_at_mut(gqa * hd);
+                        let (den, mx) = window.split_at_mut(gqa);
+                        for t in lo..hi {
+                            let (i, kvh) = (t / c.n_kv_head, t % c.n_kv_head);
+                            let at = kvh * hd;
                             for j in 0..gqa {
-                                let hh = kvh * gqa + j;
-                                let qv = &q_ref[i * qd + hh * hd..i * qd + (hh + 1) * hd];
-                                let v =
-                                    ksrc.iter().zip(qv).map(|(a, b)| a * b).sum::<f32>() * scale;
-                                s[j * n_keys + p] = v;
-                                mx[j] = mx[j].max(v);
+                                mx[j] = f32::NEG_INFINITY;
                             }
-                        }
-                        for j in 0..gqa {
-                            let sj = &mut s[j * n_keys..(j + 1) * n_keys];
-                            den[j] = crate::vmath::exp_shift_sum(sj, mx[j]) as f32;
-                            acc[j * hd..(j + 1) * hd].fill(0.0);
-                        }
-                        for p in 0..n_keys {
-                            let vsrc: &[f32] = if p < off {
-                                &vc_dec[kvh * per_head + p * hd..kvh * per_head + (p + 1) * hd]
-                            } else {
-                                &vb_ref[(p - off) * kvd + at..(p - off) * kvd + at + hd]
-                            };
-                            for j in 0..gqa {
-                                let w = s[j * n_keys + p] / den[j];
-                                let aj = &mut acc[j * hd..(j + 1) * hd];
-                                for (a, vv) in aj.iter_mut().zip(vsrc) {
-                                    *a += w * vv;
+                            for p in 0..n_keys {
+                                let ksrc: &[f32] = if p < off {
+                                    &kc_dec[kvh * per_head + p * hd..kvh * per_head + (p + 1) * hd]
+                                } else {
+                                    &kb_ref[(p - off) * kvd + at..(p - off) * kvd + at + hd]
+                                };
+                                for j in 0..gqa {
+                                    let hh = kvh * gqa + j;
+                                    let qv = &q_ref[i * qd + hh * hd..i * qd + (hh + 1) * hd];
+                                    let v = ksrc.iter().zip(qv).map(|(a, b)| a * b).sum::<f32>()
+                                        * scale;
+                                    s[j * n_keys + p] = v;
+                                    mx[j] = mx[j].max(v);
                                 }
                             }
-                        }
-                        for j in 0..gqa {
-                            let hh = kvh * gqa + j;
-                            let aj = &acc[j * hd..(j + 1) * hd];
-                            for (d, a) in aj.iter().enumerate() {
-                                // SAFETY: (row i, head hh) is owned by exactly one task.
-                                unsafe { out.set(i * qd + hh * hd + d, *a) };
+                            for j in 0..gqa {
+                                let sj = &mut s[j * n_keys..(j + 1) * n_keys];
+                                den[j] = crate::vmath::exp_shift_sum(sj, mx[j]) as f32;
+                                acc[j * hd..(j + 1) * hd].fill(0.0);
+                            }
+                            for p in 0..n_keys {
+                                let vsrc: &[f32] = if p < off {
+                                    &vc_dec[kvh * per_head + p * hd..kvh * per_head + (p + 1) * hd]
+                                } else {
+                                    &vb_ref[(p - off) * kvd + at..(p - off) * kvd + at + hd]
+                                };
+                                for j in 0..gqa {
+                                    let w = s[j * n_keys + p] / den[j];
+                                    let aj = &mut acc[j * hd..(j + 1) * hd];
+                                    for (a, vv) in aj.iter_mut().zip(vsrc) {
+                                        *a += w * vv;
+                                    }
+                                }
+                            }
+                            for j in 0..gqa {
+                                let hh = kvh * gqa + j;
+                                let aj = &acc[j * hd..(j + 1) * hd];
+                                for (d, a) in aj.iter().enumerate() {
+                                    // SAFETY: (row i, head hh) is owned by exactly one task.
+                                    unsafe { out.set(i * qd + hh * hd + d, *a) };
+                                }
                             }
                         }
                     }
