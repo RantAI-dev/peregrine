@@ -99,20 +99,41 @@ impl GptOss {
             )));
         }
 
+        // With no tapped layer, a layer's post-expert residual has no observer before the
+        // next layer's attention norm, so the add is deferred into that norm. `copy_tap` must
+        // still see the finished residual stream, so a tapped pass keeps both adds standalone.
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             // ---- the attention's norm ----
-            peregrine_core::blocks::norm::norm_rows(
-                w,
-                &l.attn_norm,
-                dm,
-                cfg.eps,
-                &st.x,
-                &mut st.xb,
-                &mut st.acts,
-                nb,
-                pool,
-                stats,
-            );
+            if pending_resid {
+                peregrine_core::blocks::norm::resid_norm_rows(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &mut st.x,
+                    &st.xb2,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            } else {
+                peregrine_core::blocks::norm::norm_rows(
+                    w,
+                    &l.attn_norm,
+                    dm,
+                    cfg.eps,
+                    &st.x,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+            }
+            pending_resid = false;
             // ---- the queries, keys and values ----
             {
                 let lbx = Disjoint::new(&mut st.lb_x);
@@ -227,17 +248,15 @@ impl GptOss {
                     }
                 }
             }
-            for i in 0..nb * dm {
-                st.x[i] += st.xb2[i];
-            }
-
             // ---- the norm the experts see, and the experts ----
-            peregrine_core::blocks::norm::norm_rows(
+            // The attention output's residual add and this norm share one pass.
+            peregrine_core::blocks::norm::resid_norm_rows(
                 w,
                 &l.post_norm,
                 dm,
                 cfg.eps,
-                &st.x,
+                &mut st.x,
+                &st.xb2,
                 &mut st.xb,
                 &mut st.acts,
                 nb,
@@ -284,8 +303,14 @@ impl GptOss {
                     stats,
                 );
             }
-            for i in 0..nb * dm {
-                st.x[i] += st.xb2[i];
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.xb2` while it normalises; nothing
+                // between here and there reads `st.x`.
+                pending_resid = true;
+            } else {
+                for i in 0..nb * dm {
+                    st.x[i] += st.xb2[i];
+                }
             }
             crate::layer::copy_tap(st, cfg, li, nb);
         }

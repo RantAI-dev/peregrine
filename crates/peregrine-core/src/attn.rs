@@ -1753,8 +1753,8 @@ pub fn combine_row(
 /// positions (DFly2 Index Share).
 ///
 /// This is the scalar engine's own arithmetic on a gathered tile: the same
-/// [`scores`] tree, the same [`crate::vmath::exp_shift_sum`] `f64` denominator,
-/// the same ascending [`mix`] of values, the same `BLOCK`-aligned online
+/// `scores` tree, the same [`crate::vmath::exp_shift_sum`] `f64` denominator,
+/// the same ascending `mix` of values, the same `BLOCK`-aligned online
 /// rescale and the same [`combine_row`] finish (whose sink exponential is
 /// [`peregrine_kernels::vmath::exp_scalar`]). No `exp`/`powf` call is made here
 /// and every read of the cache goes through `KvCache::decode_block`, so F16,

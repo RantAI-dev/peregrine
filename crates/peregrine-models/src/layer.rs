@@ -42,36 +42,11 @@ pub(crate) struct AttnWeights {
 }
 
 /// One layer's attention: the norm, the projections, the per-head q/k norms and RoPE, the KV
-/// write, the attention, the output projection, and the residual.
+/// write, the attention and the output projection, leaving the post-attention residual to the
+/// caller: the families follow this with `norm::resid_norm_rows` for the next norm, which adds
+/// `st.xb2` in the same pass.
 ///
 /// The rows are `nb` wide: `d_model` for the residual, `q_dim` for the attention's output.
-#[cfg(any(
-    feature = "arch-llama",
-    feature = "arch-qwen",
-    feature = "arch-qwen3moe",
-    feature = "arch-phi3",
-    feature = "arch-mistral3"
-))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn attention_rows(
-    w: &Weights,
-    cfg: &Config,
-    st: &mut State,
-    caches: &mut peregrine_core::model::Caches<'_>,
-    pool: &Pool,
-    l: &AttnWeights,
-    li: usize,
-    nb: usize,
-    positions: &[usize],
-    stats: &mut StepStats,
-) {
-    attention_rows_inner(
-        w, cfg, st, caches, pool, l, li, nb, positions, stats, true, true,
-    );
-}
-
-/// As [`attention_rows`], but leaves the post-attention residual add to the caller: dense
-/// follows this with `norm::resid_norm_rows` for `ffn_norm`, which adds `st.xb2` in the same pass.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_rows_no_resid(
     w: &Weights,

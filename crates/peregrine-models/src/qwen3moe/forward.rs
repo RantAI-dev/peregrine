@@ -90,20 +90,48 @@ impl Qwen3Moe {
             )));
         }
 
+        // With no tapped layer, a layer's post-expert residual has no observer before the
+        // next layer's attention norm, so the add is deferred into that norm. `copy_tap` must
+        // still see the finished residual stream, so a tapped pass keeps both adds standalone.
+        let mut pending_resid = false;
         for (li, l) in self.layers.iter().enumerate() {
             // ---- attention: Qwen3's, the dense family's own path ----
-            layer::attention_rows(w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats);
+            if pending_resid {
+                peregrine_core::blocks::norm::resid_norm_rows(
+                    w,
+                    &l.attn.attn_norm,
+                    cfg.d_model,
+                    cfg.eps,
+                    &mut st.x,
+                    &st.xb2,
+                    &mut st.xb,
+                    &mut st.acts,
+                    nb,
+                    pool,
+                    stats,
+                );
+                layer::attention_rows_no_norm_no_resid(
+                    w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
+                );
+            } else {
+                layer::attention_rows_no_resid(
+                    w, cfg, st, caches, pool, &l.attn, li, nb, positions, stats,
+                );
+            }
+            pending_resid = false;
 
             // ---- the experts ----
             // The router sees the normed residual; the block gathers the rows that chose each
             // expert, runs that expert's three matrices over them, and adds the results up in
-            // slot order, so a row's result cannot depend on the batch it was in.
-            peregrine_core::blocks::norm::norm_rows(
+            // slot order, so a row's result cannot depend on the batch it was in. The
+            // post-attention residual and this norm share one pass.
+            peregrine_core::blocks::norm::resid_norm_rows(
                 w,
                 &l.ffn_norm,
                 cfg.d_model,
                 cfg.eps,
-                &st.x,
+                &mut st.x,
+                &st.xb2,
                 &mut st.xb,
                 &mut st.acts,
                 nb,
@@ -143,8 +171,32 @@ impl Qwen3Moe {
                     stats,
                 );
             }
-            for i in 0..nb * cfg.d_model {
-                st.x[i] += st.xb2[i];
+            if li + 1 < self.layers.len() && st.tap_layers.is_empty() {
+                // The next layer's attention norm adds `st.xb2` while it normalises; nothing
+                // between here and there reads `st.x`.
+                pending_resid = true;
+            } else {
+                let xb2: &[f32] = &st.xb2;
+                let parallel = nb >= peregrine_core::blocks::ROW_PARALLEL && pool.width() > 1;
+                peregrine_core::prof::time(peregrine_core::prof::Slot::Resid, || {
+                    peregrine_core::blocks::par::for_row_chunks(
+                        pool,
+                        parallel,
+                        &mut st.x,
+                        cfg.d_model,
+                        nb,
+                        peregrine_core::blocks::par::Sched::Static,
+                        |_wk, rows, xc| {
+                            let base = rows.start * cfg.d_model;
+                            for (i, x) in xc.iter_mut().enumerate() {
+                                *x += xb2[base + i];
+                            }
+                        },
+                    );
+                });
+                if parallel {
+                    stats.barriers += 1;
+                }
             }
             layer::copy_tap(st, cfg, li, nb);
         }
