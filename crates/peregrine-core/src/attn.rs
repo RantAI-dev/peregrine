@@ -1955,11 +1955,13 @@ pub mod fast {
 
     /// Query rows one fast body shares a pass over K or V between (Wave C3).
     ///
-    /// Six rows × four keys fills twenty-four ZMM accumulators, leaving four key
-    /// vectors and the query vector of the block in flight in the ZMM file. The
-    /// mix keeps its four 16-lane value blocks (`d0 += 64`), so a pass over V serves
-    /// six rows' chains instead of four with no extra K/V load or `vcvtph2ps` and
-    /// no change to any row's arithmetic order.
+    /// Eight rows × four keys fills the ZMM file with thirty-two accumulators plus
+    /// the four key vectors and the query vector of the block in flight; LLVM keeps
+    /// the working set in registers by loading the query rows one at a time. The
+    /// mix keeps its four 16-lane value blocks (`d0 += 64`), so one pass over V
+    /// serves up to eight rows' chains (all seven query heads of a GQA group on
+    /// Qwen 2.5, all eight on Llama) with no extra K/V load or `vcvtph2ps` and no
+    /// change to any row's arithmetic order.
     pub const FAST_ROWS: usize = 8;
 
     /// Lanes of the fast order's score and denominator tree.
