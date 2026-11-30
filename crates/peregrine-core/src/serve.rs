@@ -649,9 +649,6 @@ pub struct Engine {
     /// The prompt tokens one pass carries when no slot is decoding (S5.1): the same read, wider,
     /// because no decoding user is waiting behind it.
     wide_chunk: usize,
-    /// The wide chunk for a prompt short enough that a whole pass stays in cache (Wave C4).
-    /// The fast prompt mode widens these short passes further; long prompts keep `wide_chunk`.
-    short_wide_chunk: usize,
     /// The rows one weight pass carries for work that never decodes: pooled and label slots
     /// (S4.9b, `PEREGRINE_PASS_ROWS`).
     pass_rows: usize,
@@ -944,17 +941,6 @@ impl Engine {
         // The same, for a pass with no decode row beside it (S5.1): never narrower than the
         // chunk, never wider than the scratch's row limit.
         let wide_chunk = wide_chunk.clamp(prefill_chunk, crate::options::MAX_PREFILL_CHUNK);
-        // Wave C4: the fast prompt mode reads a short whole pass in wider pieces
-        // (512 on x86-64); a long prompt keeps `wide_chunk`. An explicit chunk is
-        // one chunk, so the option still overrides both.
-        let short_wide_chunk = if crate::options::get().fast_prompt
-            && crate::options::get().prefill_chunk.is_none()
-            && cfg!(target_arch = "x86_64")
-        {
-            crate::options::WIDE_CHUNK_DEFAULT_FAST_SHORT.max(wide_chunk)
-        } else {
-            wide_chunk
-        };
         // The rows one non-decoding pass carries (S4.9b). A bidirectional model schedules
         // whole texts, so its budget is the same number but a longer text still runs alone.
         let budget_rows = pass_rows
@@ -983,7 +969,6 @@ impl Engine {
         // row limit into blocks, so this is bounded by the pass budget, not by that limit.
         let chat_rows = prefill_chunk
             .max(wide_chunk)
-            .max(short_wide_chunk)
             .max(SCRATCH_CHUNK)
             .max(LONG_PROMPT_CHUNK)
             + max_slots;
@@ -1043,7 +1028,6 @@ impl Engine {
             kv_prec,
             prefill_chunk,
             wide_chunk,
-            short_wide_chunk,
             pass_rows: budget_rows,
             fast_prompt: crate::options::get().fast_prompt,
             constrain_fast_forward: true,
@@ -2630,7 +2614,7 @@ impl Engine {
             if long_waiting {
                 LONG_PROMPT_CHUNK.max(self.wide_chunk)
             } else {
-                self.short_wide_chunk
+                self.wide_chunk
             }
         } else if long_waiting {
             LONG_PROMPT_CHUNK.max(self.prefill_chunk)
@@ -2951,12 +2935,6 @@ impl Engine {
         let width = if s.wants_tokens() {
             if other_decoding {
                 self.prefill_chunk
-            } else if last <= LONG_PROMPT {
-                // Wave C4: a short whole pass stays in cache, so the fast mode
-                // reads it in wider pieces and pays fewer barriers. A long
-                // prompt keeps `wide_chunk` — 512 loses there (see the
-                // measurements on `WIDE_CHUNK_DEFAULT_FAST_SHORT`).
-                self.short_wide_chunk
             } else {
                 self.wide_chunk
             }
