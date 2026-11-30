@@ -2081,6 +2081,61 @@ pub mod fast {
         sstride: usize,
         sofs: usize,
     ) {
+        // Wave D2: eight rows are computed as two spill-free four-row blocks.
+        // Each block holds sixteen accumulators + four query vectors + four key
+        // vectors = 24 ZMMs, inside the 32-register file; one eight-row block
+        // held 44 ZMMs and spilled twelve. Rows never interact arithmetically,
+        // so every row's FMA chain, reduction and scale multiply are unchanged.
+        if nrows > 4 {
+            scores_zmm4(
+                q,
+                hd,
+                kf,
+                &rows[4..],
+                nrows - 4,
+                len,
+                scale,
+                s,
+                sstride,
+                sofs,
+            );
+        }
+        if nrows > 0 {
+            scores_zmm4(
+                q,
+                hd,
+                kf,
+                &rows[..4],
+                nrows.min(4),
+                len,
+                scale,
+                s,
+                sstride,
+                sofs,
+            );
+        }
+    }
+
+    /// Four rows of [`scores_zmm`]: the same definition, in a register-tile that
+    /// fits. `rows` holds at least four valid entries (the caller pads it).
+    ///
+    /// # Safety
+    /// As [`scores_zmm`], with `rows.len() >= 4` and `nrows <= 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512dq,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scores_zmm4(
+        q: *const f32,
+        hd: usize,
+        kf: *const f32,
+        rows: &[usize],
+        nrows: usize,
+        len: usize,
+        scale: f32,
+        s: *mut f32,
+        sstride: usize,
+        sofs: usize,
+    ) {
         use std::arch::x86_64::*;
         assert!(
             hd.is_multiple_of(LANES),
@@ -2093,10 +2148,10 @@ pub mod fast {
         // ZMM file beside the four query vectors of the block in flight, and four keys'
         // trees share one reduction.
         while j + 4 <= len {
-            let mut a = [[_mm512_setzero_ps(); 4]; FAST_ROWS];
+            let mut a = [[_mm512_setzero_ps(); 4]; 4];
             for b in 0..nblk {
                 let d = b * LANES;
-                let mut qv = [_mm512_setzero_ps(); FAST_ROWS];
+                let mut qv = [_mm512_setzero_ps(); 4];
                 for (r, qr) in qv.iter_mut().enumerate() {
                     if r < nrows {
                         *qr = _mm512_loadu_ps(q.add(rows[r] * hd + d));
@@ -2106,7 +2161,7 @@ pub mod fast {
                 for (u, k) in kv.iter_mut().enumerate() {
                     *k = _mm512_loadu_ps(kf.add((j + u) * hd + d));
                 }
-                for r in 0..FAST_ROWS {
+                for r in 0..4 {
                     for u in 0..4 {
                         a[r][u] = _mm512_fmadd_ps(qv[r], kv[u], a[r][u]);
                     }
@@ -2122,7 +2177,7 @@ pub mod fast {
             j += 4;
         }
         while j < len {
-            let mut a = [_mm512_setzero_ps(); FAST_ROWS];
+            let mut a = [_mm512_setzero_ps(); 4];
             for b in 0..nblk {
                 let d = b * LANES;
                 let k = _mm512_loadu_ps(kf.add(j * hd + d));
@@ -2164,6 +2219,56 @@ pub mod fast {
         sstride: usize,
         sofs: usize,
     ) {
+        // Wave D2: the same two spill-free four-row blocks as `scores_zmm`.
+        if nrows > 4 {
+            scores_f16_zmm4(
+                q,
+                hd,
+                k,
+                &rows[4..],
+                nrows - 4,
+                len,
+                scale,
+                s,
+                sstride,
+                sofs,
+            );
+        }
+        if nrows > 0 {
+            scores_f16_zmm4(
+                q,
+                hd,
+                k,
+                &rows[..4],
+                nrows.min(4),
+                len,
+                scale,
+                s,
+                sstride,
+                sofs,
+            );
+        }
+    }
+
+    /// Four rows of [`scores_f16_zmm`], with the same exact widening and tree.
+    ///
+    /// # Safety
+    /// As [`scores_f16_zmm`], with `rows.len() >= 4` and `nrows <= 4`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512dq,fma,f16c")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scores_f16_zmm4(
+        q: *const f32,
+        hd: usize,
+        k: *const u8,
+        rows: &[usize],
+        nrows: usize,
+        len: usize,
+        scale: f32,
+        s: *mut f32,
+        sstride: usize,
+        sofs: usize,
+    ) {
         use std::arch::x86_64::*;
         assert!(
             hd.is_multiple_of(LANES),
@@ -2172,10 +2277,10 @@ pub mod fast {
         let nblk = hd / LANES;
         let mut j = 0;
         while j + 4 <= len {
-            let mut a = [[_mm512_setzero_ps(); 4]; FAST_ROWS];
+            let mut a = [[_mm512_setzero_ps(); 4]; 4];
             for b in 0..nblk {
                 let d = b * LANES;
-                let mut qv = [_mm512_setzero_ps(); FAST_ROWS];
+                let mut qv = [_mm512_setzero_ps(); 4];
                 for (r, qr) in qv.iter_mut().enumerate() {
                     // SAFETY: `q` holds `hd` floats at every active row and
                     // `d + LANES <= hd`.
@@ -2191,7 +2296,7 @@ pub mod fast {
                         _mm256_loadu_si256(k.add(((j + u) * hd + d) * 2) as *const __m256i);
                     *kk = _mm512_cvtph_ps(halves);
                 }
-                for r in 0..FAST_ROWS {
+                for r in 0..4 {
                     for u in 0..4 {
                         a[r][u] = _mm512_fmadd_ps(qv[r], kv[u], a[r][u]);
                     }
@@ -2210,7 +2315,7 @@ pub mod fast {
             j += 4;
         }
         while j < len {
-            let mut a = [_mm512_setzero_ps(); FAST_ROWS];
+            let mut a = [_mm512_setzero_ps(); 4];
             for b in 0..nblk {
                 let d = b * LANES;
                 // SAFETY: the tail key is inside `len` and `d + LANES <= hd`.
@@ -2298,14 +2403,13 @@ pub mod fast {
             hd.is_multiple_of(LANES),
             "the fast body takes whole 16-lane blocks"
         );
-        // Sixty-four dimensions at a time: sixteen accumulators (four rows × four lane
-        // blocks), so each position's four value vectors are loaded once and each row's
-        // weight is broadcast once, for sixteen fused multiply-adds. Every loop below
-        // has a constant trip count, which is what keeps the accumulators in the
-        // register file.
+        // Wave D2: thirty-two dimensions at a time: sixteen accumulators (eight
+        // rows × two lane blocks), two value vectors and one weight broadcast —
+        // no ZMM spills at `FAST_ROWS = 8`. Each element's `alpha · o` and
+        // ascending-j FMA chain is unchanged; only the tile width is smaller.
         let mut d0 = 0;
-        while d0 + 64 <= hd {
-            let mut acc = [[_mm512_setzero_ps(); 4]; FAST_ROWS];
+        while d0 + 32 <= hd {
+            let mut acc = [[_mm512_setzero_ps(); 2]; FAST_ROWS];
             for (r, ar) in acc.iter_mut().enumerate() {
                 let al = _mm512_set1_ps(*alpha.add(rows[r]));
                 for (l, a) in ar.iter_mut().enumerate() {
@@ -2314,7 +2418,7 @@ pub mod fast {
             }
             for j in 0..len {
                 let row = v.add(j * hd + d0);
-                let mut vv = [_mm512_setzero_ps(); 4];
+                let mut vv = [_mm512_setzero_ps(); 2];
                 for (l, x) in vv.iter_mut().enumerate() {
                     *x = _mm512_loadu_ps(row.add(l * LANES));
                 }
@@ -2330,7 +2434,7 @@ pub mod fast {
                     _mm512_storeu_ps(o.add(rows[r] * hd + d0 + l * LANES), *a);
                 }
             }
-            d0 += 64;
+            d0 += 32;
         }
         // The head's last lane blocks (80 and 16 wide heads are not a multiple of 64).
         while d0 < hd {
@@ -2380,9 +2484,11 @@ pub mod fast {
             hd.is_multiple_of(LANES),
             "the fast body takes whole 16-lane blocks"
         );
+        // Wave D2: the same spill-free 32-lane tiles as `mix_zmm`; the F16
+        // widening is exact and the per-element FMA order is unchanged.
         let mut d0 = 0;
-        while d0 + 64 <= hd {
-            let mut acc = [[_mm512_setzero_ps(); 4]; FAST_ROWS];
+        while d0 + 32 <= hd {
+            let mut acc = [[_mm512_setzero_ps(); 2]; FAST_ROWS];
             for (r, ar) in acc.iter_mut().enumerate() {
                 // SAFETY: `alpha`, `o` and `rows` are as `mix_zmm` requires.
                 let al = _mm512_set1_ps(*alpha.add(rows[r]));
@@ -2393,9 +2499,9 @@ pub mod fast {
                 }
             }
             for j in 0..len {
-                let mut vv = [_mm512_setzero_ps(); 4];
+                let mut vv = [_mm512_setzero_ps(); 2];
                 for (l, x) in vv.iter_mut().enumerate() {
-                    // SAFETY: `v` holds `len · hd` halves and this position's four
+                    // SAFETY: `v` holds `len · hd` halves and this position's two
                     // 16-lane blocks lie inside its `hd` halves.
                     let halves =
                         _mm256_loadu_si256(v.add((j * hd + d0 + l * LANES) * 2) as *const __m256i);
@@ -2415,7 +2521,7 @@ pub mod fast {
                     _mm512_storeu_ps(o.add(rows[r] * hd + d0 + l * LANES), *a);
                 }
             }
-            d0 += 64;
+            d0 += 32;
         }
         // A head's last lane blocks (80 and 16 wide heads are not a multiple of 64).
         while d0 < hd {
