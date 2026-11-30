@@ -518,18 +518,29 @@ mod tests {
                         "n {n} nb {nb} t {threads}: gelu output"
                     );
                     for b in 0..nb {
-                        assert_eq!(acts_fused[b].q, acts_ref[b].q, "row {b}: codes");
-                        assert_eq!(
-                            bits(&acts_fused[b].d),
-                            bits(&acts_ref[b].d),
-                            "row {b}: scales"
-                        );
-                        assert_eq!(acts_fused[b].qk, acts_ref[b].qk, "row {b}: 256 codes");
-                        assert_eq!(
-                            bits(&acts_fused[b].dk),
-                            bits(&acts_ref[b].dk),
-                            "row {b}: 256 scales"
-                        );
+                        if acts_fused[b].q.is_empty() && acts_fused[b].qk.is_empty() {
+                            // Wave B quantises straight into kq; no per-row
+                            // layouts are built. The interleaved buffers are
+                            // compared with the full-fill reference below.
+                            assert_eq!(acts_fused[b].n, acts_ref[b].n, "row {b}: width");
+                            assert!(
+                                acts_fused[b].q.is_empty() && acts_fused[b].qk.is_empty(),
+                                "row {b}: the direct path must not fill unused layouts"
+                            );
+                        } else {
+                            assert_eq!(acts_fused[b].q, acts_ref[b].q, "row {b}: codes");
+                            assert_eq!(
+                                bits(&acts_fused[b].d),
+                                bits(&acts_ref[b].d),
+                                "row {b}: scales"
+                            );
+                            assert_eq!(acts_fused[b].qk, acts_ref[b].qk, "row {b}: 256 codes");
+                            assert_eq!(
+                                bits(&acts_fused[b].dk),
+                                bits(&acts_ref[b].dk),
+                                "row {b}: 256 scales"
+                            );
+                        }
                     }
                     // The group-local interleave is the same function the
                     // separate fill uses, group for group.
@@ -611,12 +622,18 @@ mod tests {
                         "n {n} nb {nb} t {threads}: swiglu_oai output"
                     );
                     for b in 0..nb {
-                        assert_eq!(acts_fused[b].q, acts_ref[b].q, "row {b}: codes");
-                        assert_eq!(
-                            bits(&acts_fused[b].d),
-                            bits(&acts_ref[b].d),
-                            "row {b}: scales"
-                        );
+                        if acts_fused[b].q.is_empty() && acts_fused[b].qk.is_empty() {
+                            // See `gelu_rows_q8_prefill_is_bit_identical`: the
+                            // direct path's promise is the interleaved form.
+                            assert_eq!(acts_fused[b].n, acts_ref[b].n, "row {b}: width");
+                        } else {
+                            assert_eq!(acts_fused[b].q, acts_ref[b].q, "row {b}: codes");
+                            assert_eq!(
+                                bits(&acts_fused[b].d),
+                                bits(&acts_ref[b].d),
+                                "row {b}: scales"
+                            );
+                        }
                     }
                     let n_sb = kq.n_sb;
                     let mut kq_ref = peregrine_kernels::kq::KqActs::default();
