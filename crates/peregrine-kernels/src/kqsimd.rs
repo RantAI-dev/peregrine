@@ -3383,7 +3383,10 @@ pub unsafe fn q8k_gemm_zmm_cols(
     nb: usize,
     out: &mut [f32],
 ) {
-    assert!((1..=crate::kq8::Q8K_GROUPS).contains(&groups), "1..=32 groups");
+    assert!(
+        (1..=crate::kq8::Q8K_GROUPS).contains(&groups),
+        "1..=32 groups"
+    );
     assert!(
         form.len() >= n_sb * crate::kq8::Q8K_SIZE,
         "the form holds fewer than n_sb super-blocks"
@@ -4137,7 +4140,10 @@ pub unsafe fn q8k_gemm_avx2_cols(
     nb: usize,
     out: &mut [f32],
 ) {
-    assert!((1..=crate::kq8::Q8K_GROUPS).contains(&groups), "1..=32 groups");
+    assert!(
+        (1..=crate::kq8::Q8K_GROUPS).contains(&groups),
+        "1..=32 groups"
+    );
     assert!(
         form.len() >= n_sb * crate::kq8::Q8K_SIZE,
         "the form holds fewer than n_sb super-blocks"
@@ -5877,7 +5883,8 @@ mod tests {
                 for b in 0..nb {
                     for row in 0..8 {
                         let want = crate::kq8::dot_q8k(&form, n_sb, row, &kq, b);
-                        let want_short = crate::kq8::dot_q8k_groups(&form, n_sb, groups, row, &kq, b);
+                        let want_short =
+                            crate::kq8::dot_q8k_groups(&form, n_sb, groups, row, &kq, b);
                         assert_eq!(full[b * 8 + row].to_bits(), want.to_bits());
                         assert_eq!(short[b * 8 + row].to_bits(), want_short.to_bits());
                         assert_eq!(
