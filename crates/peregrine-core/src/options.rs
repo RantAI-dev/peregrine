@@ -199,6 +199,18 @@ pub fn wide_chunk_default_for(_tier: crate::cpu::Tier) -> usize {
 /// choice and its scratch is half the size. S5.4c re-measures this in a quiet window.
 pub const WIDE_CHUNK_DEFAULT_FAST: usize = 256;
 
+/// The fast mode's wide chunk for a **short** prompt on x86-64 (Wave C4): 512.
+///
+/// Interleaved five-to-nine-round A/B on the twelve-core host after Wave C3:
+/// 512 is 3.0% faster on Llama 3.2 1B 512/12, 3.7% on Qwen 2.5 0.5B 512/12
+/// and 3.6% on Qwen3 1.7B 512/12, because it halves the barrier count of a
+/// pass that already fits in cache. The same width is 1.4% slower on Qwen
+/// 2.5 0.5B 4096/12 and 1.9% slower on Llama 3.2 1B 4096/12, where a wide
+/// pass loses the cache residency that made it win at 512. So the wide chunk
+/// stays 256 for a long prompt and widens only when the whole prompt is short.
+/// As always with the chunk, only scheduling moves — no bit does.
+pub const WIDE_CHUNK_DEFAULT_FAST_SHORT: usize = 512;
+
 /// The fast mode's wide chunk on aarch64: **512** (S5.4e). Measured on the DGX Spark at ten
 /// threads on Llama 3.2 1B and Qwen 2.5 0.5B, 512 is 7.7–26.6 % ahead of 256 on both prompt
 /// lengths (512 and 4 096 tokens) and level at one thread (81.0 against 81.0 tok/s on the 1B,
