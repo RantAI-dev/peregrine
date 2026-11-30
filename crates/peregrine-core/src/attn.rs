@@ -1960,7 +1960,7 @@ pub mod fast {
     /// mix keeps its four 16-lane value blocks (`d0 += 64`), so a pass over V serves
     /// six rows' chains instead of four with no extra K/V load or `vcvtph2ps` and
     /// no change to any row's arithmetic order.
-    pub const FAST_ROWS: usize = 6;
+    pub const FAST_ROWS: usize = 8;
 
     /// Lanes of the fast order's score and denominator tree.
     const LANES: usize = 16;
