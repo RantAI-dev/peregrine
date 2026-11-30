@@ -1953,13 +1953,14 @@ fn avx512_attn(head_dim: usize) -> bool {
 pub mod fast {
     use super::*;
 
-    /// Query rows one fast body shares a pass over K or V between.
+    /// Query rows one fast body shares a pass over K or V between (Wave C3).
     ///
-    /// Four rows × four keys is the widest score tile that keeps its sixteen 16-lane
-    /// accumulators, the four query vectors and the four key vectors in the ZMM file at
-    /// once; the same four rows fill sixteen accumulators over a 64-dimension value
-    /// block, so one pass over V serves all four rows' mixes.
-    pub const FAST_ROWS: usize = 4;
+    /// Six rows × four keys fills twenty-four ZMM accumulators, leaving four key
+    /// vectors and the query vector of the block in flight in the ZMM file. The
+    /// mix keeps its four 16-lane value blocks (`d0 += 64`), so a pass over V serves
+    /// six rows' chains instead of four with no extra K/V load or `vcvtph2ps` and
+    /// no change to any row's arithmetic order.
+    pub const FAST_ROWS: usize = 6;
 
     /// Lanes of the fast order's score and denominator tree.
     const LANES: usize = 16;
