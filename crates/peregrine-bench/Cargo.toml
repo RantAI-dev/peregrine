@@ -11,7 +11,7 @@ homepage.workspace = true
 publish = false
 
 [dependencies]
-peregrine-core = { workspace = true }
+peregrine-core = { workspace = true, features = ["fmt-kquant", "fmt-legacy"] }
 peregrine-kernels = { workspace = true, features = ["fmt-kquant", "fmt-legacy"] }
 peregrine-models = { workspace = true }
 
