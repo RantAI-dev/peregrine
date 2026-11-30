@@ -206,6 +206,22 @@ pub const WIDE_CHUNK_DEFAULT_FAST: usize = 256;
 /// set, so ARM widens; x86 keeps 256.
 pub const WIDE_CHUNK_DEFAULT_FAST_ARM: usize = 512;
 
+/// Wave E: on x86-64 the fast mode reads a **long** prompt in 512-row passes,
+/// while a short one keeps the 256 of [`WIDE_CHUNK_DEFAULT_FAST`].
+///
+/// Five interleaved rounds on 8d95737, 12 threads pinned to cpus 0-23,
+/// `PEREGRINE_PREFILL_CHUNK` against the engine's 256 default (tok/s):
+///
+/// | model | 4096, 256 | 4096, 512 |
+/// |---|---|---|
+/// | Llama 3.2 1B | 391.0 | 394.9 (+1.0%) |
+/// | Qwen3 1.7B | 250.5 | 254.8 (+1.7%) |
+/// | Qwen 2.5 0.5B | 697.4 | 710.3 (+1.9%) |
+///
+/// At 512 tokens the same sweep reverses (256 wins by 4-9%), so the width
+/// follows the prompt length, not the model. Only scheduling moves — no bit.
+pub const LONG_WIDE_CHUNK_DEFAULT_FAST: usize = 512;
+
 /// [`wide_chunk_default_for`] for the process's mode: the fast prompt mode widens further
 /// (`WIDE_CHUNK_DEFAULT_FAST`, or `WIDE_CHUNK_DEFAULT_FAST_ARM` on aarch64), because a prompt
 /// row read from the 8-bit form pays one scale multiply per 256 weights and wants more rows
