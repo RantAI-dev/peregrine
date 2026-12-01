@@ -3296,6 +3296,7 @@ pub unsafe fn q8k_build_q6k_zmm(tile: &[u8], n_sb: usize, form: &mut [u8]) {
 unsafe fn q8k_group_zmm<const N: usize>(
     form: &[u8],
     n_sb: usize,
+    groups: usize,
     acts: &KqActs,
     row0: usize,
     out: &mut [f32],
@@ -3321,8 +3322,14 @@ unsafe fn q8k_group_zmm<const N: usize>(
         let mut sumi = [_mm512_setzero_si512(); N];
         let soff = sb * 1024;
         // One 512-bit weight operand per (group of eight weights), shared by every
-        // activation row; `vpdpbusd` gives two int32 partials per row.
-        for g in 0..crate::kq8::Q8K_GROUPS {
+        // activation row; `vpdpbusd` gives two int32 partials per row. Only the
+        // last super-block can be short; earlier ones always have all 32 groups.
+        let gend = if sb + 1 == n_sb {
+            groups
+        } else {
+            crate::kq8::Q8K_GROUPS
+        };
+        for g in 0..gend {
             let w = _mm512_loadu_si512(t.add(g * 64) as *const __m512i);
             for (u, s) in sumi.iter_mut().enumerate() {
                 let b = acodes[u].add(soff + g * 32);
@@ -3357,6 +3364,29 @@ unsafe fn q8k_group_zmm<const N: usize>(
 /// super-blocks, the activation at least as many and at least `nb` rows.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
 pub unsafe fn q8k_gemm_zmm(form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, out: &mut [f32]) {
+    q8k_gemm_zmm_cols(form, n_sb, crate::kq8::Q8K_GROUPS, acts, nb, out)
+}
+
+/// [`q8k_gemm_zmm`] with the last super-block limited to `groups` eight-weight
+/// groups. Every skipped group would multiply a zero (padded) weight code by a
+/// zero (padded) activation code and add nothing to `sumi`, and the `+128·Σa` bias
+/// already reads `sum256`'s zero padded lanes, so the bits cannot move.
+///
+/// # Safety
+/// As [`q8k_gemm_zmm`], with `groups` in `1..=32`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")]
+pub unsafe fn q8k_gemm_zmm_cols(
+    form: &[u8],
+    n_sb: usize,
+    groups: usize,
+    acts: &KqActs,
+    nb: usize,
+    out: &mut [f32],
+) {
+    assert!(
+        (1..=crate::kq8::Q8K_GROUPS).contains(&groups),
+        "1..=32 groups"
+    );
     assert!(
         form.len() >= n_sb * crate::kq8::Q8K_SIZE,
         "the form holds fewer than n_sb super-blocks"
@@ -3372,17 +3402,17 @@ pub unsafe fn q8k_gemm_zmm(form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, o
     );
     let mut b0 = 0;
     while nb - b0 >= 8 {
-        q8k_group_zmm::<8>(form, n_sb, acts, b0, out);
+        q8k_group_zmm::<8>(form, n_sb, groups, acts, b0, out);
         b0 += 8;
     }
     while nb - b0 >= 4 {
-        q8k_group_zmm::<4>(form, n_sb, acts, b0, out);
+        q8k_group_zmm::<4>(form, n_sb, groups, acts, b0, out);
         b0 += 4;
     }
     match nb - b0 {
-        3 => q8k_group_zmm::<3>(form, n_sb, acts, b0, out),
-        2 => q8k_group_zmm::<2>(form, n_sb, acts, b0, out),
-        1 => q8k_group_zmm::<1>(form, n_sb, acts, b0, out),
+        3 => q8k_group_zmm::<3>(form, n_sb, groups, acts, b0, out),
+        2 => q8k_group_zmm::<2>(form, n_sb, groups, acts, b0, out),
+        1 => q8k_group_zmm::<1>(form, n_sb, groups, acts, b0, out),
         _ => {}
     }
 }
@@ -4006,6 +4036,7 @@ pub unsafe fn q8k_build_q5_0_avx2(tile: &[u8], n_blk: usize, form: &mut [u8]) {
 unsafe fn q8k_group_avx2<const N: usize>(
     form: &[u8],
     n_sb: usize,
+    groups: usize,
     acts: &KqActs,
     row0: usize,
     out: &mut [f32],
@@ -4041,8 +4072,14 @@ unsafe fn q8k_group_avx2<const N: usize>(
             let mut sumi = [_mm256_setzero_si256(); N];
             // One 256-bit weight operand per (four rows, eight weights), shared by
             // every activation row in the group: `vpsignb` and `vpmaddubsw` then
-            // produce 32 products per instruction, four int16 per row.
-            for g in 0..crate::kq8::Q8K_GROUPS {
+            // produce 32 products per instruction, four int16 per row. The last
+            // super-block may have fewer than 32 live groups.
+            let gend = if sb + 1 == n_sb {
+                groups
+            } else {
+                crate::kq8::Q8K_GROUPS
+            };
+            for g in 0..gend {
                 let w = _mm256_loadu_si256(t.add(g * 64 + half * 32) as *const __m256i);
                 let ws = _mm256_sub_epi8(w, bias);
                 let wa = _mm256_abs_epi8(ws);
@@ -4087,6 +4124,26 @@ unsafe fn q8k_group_avx2<const N: usize>(
 /// super-blocks, the activation at least as many and at least `nb` rows.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn q8k_gemm_avx2(form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, out: &mut [f32]) {
+    q8k_gemm_avx2_cols(form, n_sb, crate::kq8::Q8K_GROUPS, acts, nb, out)
+}
+
+/// [`q8k_gemm_avx2`] with the last super-block limited to `groups` live groups.
+///
+/// # Safety
+/// As [`q8k_gemm_avx2`], with `groups` in `1..=32`.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn q8k_gemm_avx2_cols(
+    form: &[u8],
+    n_sb: usize,
+    groups: usize,
+    acts: &KqActs,
+    nb: usize,
+    out: &mut [f32],
+) {
+    assert!(
+        (1..=crate::kq8::Q8K_GROUPS).contains(&groups),
+        "1..=32 groups"
+    );
     assert!(
         form.len() >= n_sb * crate::kq8::Q8K_SIZE,
         "the form holds fewer than n_sb super-blocks"
@@ -4102,17 +4159,17 @@ pub unsafe fn q8k_gemm_avx2(form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, 
     );
     let mut b0 = 0;
     while nb - b0 >= 8 {
-        q8k_group_avx2::<8>(form, n_sb, acts, b0, out);
+        q8k_group_avx2::<8>(form, n_sb, groups, acts, b0, out);
         b0 += 8;
     }
     while nb - b0 >= 4 {
-        q8k_group_avx2::<4>(form, n_sb, acts, b0, out);
+        q8k_group_avx2::<4>(form, n_sb, groups, acts, b0, out);
         b0 += 4;
     }
     match nb - b0 {
-        3 => q8k_group_avx2::<3>(form, n_sb, acts, b0, out),
-        2 => q8k_group_avx2::<2>(form, n_sb, acts, b0, out),
-        1 => q8k_group_avx2::<1>(form, n_sb, acts, b0, out),
+        3 => q8k_group_avx2::<3>(form, n_sb, groups, acts, b0, out),
+        2 => q8k_group_avx2::<2>(form, n_sb, groups, acts, b0, out),
+        1 => q8k_group_avx2::<1>(form, n_sb, groups, acts, b0, out),
         _ => {}
     }
 }
@@ -4436,7 +4493,7 @@ mod tests {
             let tile = q4k8_tile(&mut rng, n_sb);
             let batch = acts(&mut rng, 40, n);
             let mut kq = KqActs::default();
-            kq.fill(&batch);
+            kq.fill_padded(&batch, true);
             // Every width from one row to five whole eight-row groups, so each
             // group size and each remainder the dispatcher hands out is walked.
             for nb in 1..=40usize {
@@ -4479,7 +4536,7 @@ mod tests {
             let tile = q4k8_tile(&mut rng, n_sb);
             let batch = acts(&mut rng, 40, n);
             let mut kq = KqActs::default();
-            kq.fill(&batch);
+            kq.fill_padded(&batch, true);
             let mut scratch = vec![0u8; n_sb * Q4K8_WIDE];
             for nb in 4..=40usize {
                 let mut narrow = vec![0.0f32; nb * 8];
@@ -4532,7 +4589,7 @@ mod tests {
             let tile = q6k8_tile(&mut rng, n_sb);
             let batch = acts(&mut rng, 40, n);
             let mut kq = KqActs::default();
-            kq.fill(&batch);
+            kq.fill_padded(&batch, true);
             for nb in 4..=40usize {
                 let mut avx2 = vec![0.0f32; nb * 8];
                 let mut zmm = vec![0.0f32; nb * 8];
@@ -5757,7 +5814,7 @@ mod tests {
         for &nb in widths.iter() {
             let batch = acts(&mut rng, nb, n);
             let mut kq = KqActs::default();
-            kq.fill(&batch);
+            kq.fill_padded(&batch, true);
             for form in forms.iter() {
                 let sb = form.len() / crate::kq8::Q8K_SIZE;
                 let mut got = vec![0.0f32; nb * 8];
@@ -5770,6 +5827,70 @@ mod tests {
                             want.to_bits(),
                             "width {nb}, row {r}, activation {b}: {} against {want}",
                             got[b * 8 + r]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The unpadded last super-block must be *exactly* the padded loop: the form's
+    /// missing weights are zero codes (stored biased as 128) and the padded
+    /// activation codes are zero, so `128 · 0 = 0` and `sum256`'s padded lanes are
+    /// zero too. A Q5_0 matrix (Qwen 2.5 0.5B is 896 wide) is the case that has a
+    /// short last super-block; this sweeps every partial width, including the
+    /// whole-super-block ones where nothing may be skipped.
+    #[test]
+    #[cfg(all(feature = "fmt-legacy", target_arch = "x86_64"))]
+    fn the_short_last_super_block_is_bit_identical_to_the_full_one() {
+        if !have_zmm512() {
+            return;
+        }
+        let mut rng = Rng(0x7A5B_1000);
+        let mut trng = crate::kq8::tiles::Rng(0x7A5B_2000);
+        for cols in [32usize, 96, 128, 224, 384, 896, 256, 512, 1024] {
+            let n_sb = cols.div_ceil(crate::kq8::Q8K_WEIGHTS);
+            let n_blk = cols / Q5_0_WEIGHTS;
+            let tile = crate::kq8::tiles::q5_08_tile(&mut trng, n_blk);
+            let mut form = vec![0u8; crate::kq8::form_size(n_sb)];
+            crate::kq8::build_q5_0(&tile, n_blk, &mut form);
+            // The engine's padded per-256 layout: `qk` covers n_sb · 256 codes and
+            // the lanes past `cols` are zero.
+            let batch: Vec<QuantAct> = (0..9)
+                .map(|_| {
+                    let x: Vec<f32> = (0..cols)
+                        .map(|_| (rng.next_u8() as f32 / 127.0 - 1.0) * 3.0)
+                        .collect();
+                    let mut a = QuantAct::with_capacity(n_sb * 256);
+                    a.set_pad_k_layout(true);
+                    a.fill(&x);
+                    a
+                })
+                .collect();
+            let mut kq = KqActs::default();
+            kq.fill_padded(&batch, true);
+            let groups = crate::kq8::last_groups(cols);
+            assert_eq!(groups, ((cols - 1) % 256) / 8 + 1);
+            for nb in [1usize, 4, 9] {
+                let mut full = vec![0.0f32; nb * 8];
+                let mut short = vec![0.0f32; nb * 8];
+                // SAFETY: the tier is checked; the form holds n_sb super-blocks,
+                // the activation at least as many and at least nb rows.
+                unsafe {
+                    q8k_gemm_zmm(&form, n_sb, &kq, nb, &mut full);
+                    q8k_gemm_zmm_cols(&form, n_sb, groups, &kq, nb, &mut short);
+                }
+                for b in 0..nb {
+                    for row in 0..8 {
+                        let want = crate::kq8::dot_q8k(&form, n_sb, row, &kq, b);
+                        let want_short =
+                            crate::kq8::dot_q8k_groups(&form, n_sb, groups, row, &kq, b);
+                        assert_eq!(full[b * 8 + row].to_bits(), want.to_bits());
+                        assert_eq!(short[b * 8 + row].to_bits(), want_short.to_bits());
+                        assert_eq!(
+                            short[b * 8 + row].to_bits(),
+                            full[b * 8 + row].to_bits(),
+                            "cols {cols} groups {groups} width {nb} row {row}"
                         );
                     }
                 }
@@ -5807,7 +5928,7 @@ mod tests {
             for &nb in widths.iter() {
                 let batch = acts(&mut rng, nb, n);
                 let mut kq = KqActs::default();
-                kq.fill(&batch);
+                kq.fill_padded(&batch, true);
                 let mut twin = vec![0.0f32; nb * 16];
                 crate::kq8::gemm_q8k_pair(&pair, n_sb, &kq, nb, &mut twin);
                 let mut eight = vec![0.0f32; nb * 8];

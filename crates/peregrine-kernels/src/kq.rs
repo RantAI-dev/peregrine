@@ -1148,6 +1148,139 @@ fn fill_group_q8_only_with<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Wave B: direct f32 → q8k group fill
+// ---------------------------------------------------------------------------
+
+/// The per-256 arithmetic of [`QuantAct::fill`]'s `qk`/`dk`/`bsums` path, shared by
+/// the direct fill below. `x` holds a whole super-block, except that a short last
+/// one holds only its real floats (the rest are zero-filled here, exactly as
+/// `fill_avx2`/`fill_scalar` pad it).
+///
+/// The scale comes from the same absmax reduction the ordinary fill uses — the 8-wide
+/// AVX2 fold on x86, NEON's on aarch64, the scalar fold otherwise — so `d`, `inv`,
+/// every code and every run sum are the very same bits.
+#[inline]
+fn quantize_256(x: &[f32], codes: &mut [i8; 256], bsums: &mut [i16; 16]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    let amax = if crate::simd::have_avx2() {
+        // SAFETY: `have_avx2` checked; `x` holds at most 256 readable floats.
+        unsafe { crate::simd::absmax(x) }
+    } else {
+        x.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+    };
+    #[cfg(target_arch = "aarch64")]
+    let amax = if crate::cpu::have_neon() {
+        // SAFETY: NEON checked; `x` holds at most 256 readable floats.
+        unsafe { crate::neon::absmax(x) }
+    } else {
+        x.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+
+    let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+    let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+    let mut halves = 0;
+    for (h, half) in x.chunks_exact(32).enumerate() {
+        quantize_32_dispatch(half, inv, &mut codes[h * 32..h * 32 + 32]);
+        for (i, run) in codes[h * 32..h * 32 + 32].chunks_exact(16).enumerate() {
+            bsums[h * 2 + i] = run.iter().map(|&q| q as i16).sum();
+        }
+        halves += 1;
+    }
+    for c in codes[halves * 32..].iter_mut() {
+        *c = 0;
+    }
+    for s in bsums[halves * 2..].iter_mut() {
+        *s = 0;
+    }
+    d
+}
+
+/// One 32-float block through the widest tier available, with `quantize32`'s exact
+/// half-away-from-zero arithmetic on every tier.
+#[inline]
+fn quantize_32_dispatch(x: &[f32], inv: f32, out: &mut [i8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::cpu_has!("avx512f") {
+            // SAFETY: AVX-512F checked; 16 readable floats and 16 writable bytes
+            // per call, and `out` is a 32-byte slice.
+            unsafe {
+                crate::simd::quantize16_zmm(x.as_ptr(), inv, out.as_mut_ptr());
+                crate::simd::quantize16_zmm(x.as_ptr().add(16), inv, out.as_mut_ptr().add(16));
+            }
+            return;
+        }
+        if crate::simd::have_avx2() {
+            // SAFETY: AVX2 checked; 32 readable floats and 32 writable bytes.
+            unsafe { crate::simd::quantize32(x.as_ptr(), inv, out.as_mut_ptr()) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if crate::cpu::have_neon() {
+            // SAFETY: NEON checked; 32 readable floats and 32 writable bytes.
+            unsafe { crate::neon::quantize32(x.as_ptr(), inv, out.as_mut_ptr()) };
+            return;
+        }
+    }
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+}
+
+/// Build a group's interleaved q8 form straight from the group's f32 activation rows,
+/// skipping `QuantAct::fill`'s per-32 pass and the separate q8k copy entirely (Wave B).
+///
+/// Row `t` of the group is found by `row(t)`; a `None` row is a padded tail lane and
+/// is zeroed in all three buffers. The written layout, the scale and the code bytes
+/// are identical to `a.fill(x)` followed by [`fill_group_q8_only_rows`] — see
+/// the `direct_q8_fill_is_bit_identical_to_fill_then_interleave` unit test.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_q8_only_from_f32<'a>(
+    q: &mut [i8],
+    d: &mut [f32],
+    sum256: &mut [i32],
+    n_sb: usize,
+    mut row: impl FnMut(usize) -> Option<&'a [f32]>,
+) {
+    let mut codes = [0i8; 256];
+    let mut bsums = [0i16; 16];
+    for sb in 0..n_sb {
+        let base = sb * 1024;
+        for t in 0..ACT_GROUP {
+            let at_row = sb * ACT_GROUP + t;
+            match row(t) {
+                None => {
+                    d[at_row] = 0.0;
+                    sum256[at_row] = 0;
+                    for j in 0..32 {
+                        q[base + j * 32 + t * 8..base + j * 32 + t * 8 + 8].fill(0);
+                    }
+                }
+                Some(x) => {
+                    let lo = sb * 256;
+                    let blk = if lo < x.len() {
+                        &x[lo..(lo + 256).min(x.len())]
+                    } else {
+                        &[]
+                    };
+                    let scale = quantize_256(blk, &mut codes, &mut bsums);
+                    for j in 0..32 {
+                        let dst = base + j * 32 + t * 8;
+                        q[dst..dst + 8].copy_from_slice(&codes[j * 8..j * 8 + 8]);
+                    }
+                    d[at_row] = scale;
+                    sum256[at_row] = bsums.iter().map(|&s| s as i32).sum();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The scalar reference for the repacked layout
 // ---------------------------------------------------------------------------
 
@@ -1864,6 +1997,66 @@ mod tests {
                 g,
                 n_sb,
             );
+        }
+    }
+
+    /// Wave B's direct f32 → q8k fill must produce every code, scale and sum bit for
+    /// bit what `QuantAct::fill` plus `fill_group_q8_only` produced before it. The
+    /// widths include Q5_0's short padded last super-block (896 = 3½ × 256) and a
+    /// batch that does not fill its last four-row group.
+    #[test]
+    fn direct_q8_fill_is_bit_identical_to_fill_then_interleave() {
+        let mut rng = Rng(0x5EED_B001_A512_C0DE);
+        for n in [256usize, 896, 2048, 4864, 8192] {
+            let padded = !n.is_multiple_of(256);
+            let n_sb = n.div_ceil(256);
+            for nb in [1usize, 3, 4, 5, 16, 17] {
+                let rows: Vec<Vec<f32>> = (0..nb)
+                    .map(|b| {
+                        (0..n)
+                            .map(|i| {
+                                let r = (rng.next_u8() as u32 * 17 % 4001) as f32;
+                                (r - 2000.0) / 1024.0 + (b * 7 + i % 13) as f32 * 1e-4
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut acts: Vec<QuantAct> = rows
+                    .iter()
+                    .map(|_| {
+                        let mut a = QuantAct::with_capacity(n);
+                        a.set_pad_k_layout(true);
+                        a.prompt = true;
+                        a
+                    })
+                    .collect();
+                for (a, x) in acts.iter_mut().zip(&rows) {
+                    a.fill(x);
+                }
+                let mut want = KqActs::default();
+                fill_only(&mut want, &acts, padded);
+
+                let mut got = KqActs::default();
+                got.size_for_q8_only(&acts, padded);
+                for g in 0..nb.div_ceil(ACT_GROUP) {
+                    let b0 = g * ACT_GROUP;
+                    fill_q8_only_from_f32(
+                        &mut got.q[g * n_sb * 1024..(g + 1) * n_sb * 1024],
+                        &mut got.d[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                        &mut got.sum256[g * n_sb * ACT_GROUP..(g + 1) * n_sb * ACT_GROUP],
+                        n_sb,
+                        |t| rows.get(b0 + t).map(|v| v.as_slice()),
+                    );
+                }
+                assert_eq!(got.q, want.q, "n {n} nb {nb}: codes");
+                assert_eq!(
+                    got.d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "n {n} nb {nb}: scales"
+                );
+                assert_eq!(got.sum256, want.sum256, "n {n} nb {nb}: sums");
+                assert_eq!(got.n_sb, n_sb);
+            }
         }
     }
 

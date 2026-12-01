@@ -18,7 +18,7 @@
 use crate::attn;
 use crate::pool::Pool;
 use crate::quant::QuantAct;
-use peregrine_kernels::kq::{self, fill_group_q8_only_rows, ACT_GROUP};
+use peregrine_kernels::kq::{self, fill_group_q8_only_rows, fill_q8_only_from_f32, ACT_GROUP};
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -263,6 +263,22 @@ pub fn for_q8_prefill_groups<F>(
     let n_sb = kq.n_sb;
     let groups = nb.div_ceil(ACT_GROUP);
 
+    // Wave B: when every matrix of this block reads only the interleaved 8-bit
+    // form (the caller got here from `q8_prefill_plan`, which has checked the
+    // matrices), its aligned output rows read no per-32 activation field. Build
+    // q8k straight from the f32 rows in this same join instead of quantising all
+    // the unused layouts first and copying the codes out afterwards.
+    let direct = n.is_multiple_of(8)
+        && (n.is_multiple_of(256) || padded)
+        && acts[..nb]
+            .iter()
+            .all(|a| a.quantize && !a.keep_f32 && !a.ternary && !a.ptq1 && a.prompt);
+    if direct {
+        for a in &mut acts[..nb] {
+            a.q8k_only = true;
+        }
+    }
+
     let ov = Disjoint::new(&mut out[..nb * n]);
     let aw = Disjoint::new(acts);
     let q = Disjoint::new(kq.q.as_mut_slice());
@@ -276,11 +292,22 @@ pub fn for_q8_prefill_groups<F>(
             // SAFETY: the four rows of group `g` are claimed once, by the worker
             // that took this group; no other worker writes them.
             let rows = unsafe { aw.chunk(b0, b1 - b0) };
+            // Keep the very same row slices: the direct fill reads the f32 result
+            // the closure just wrote here, instead of a second view of `out`.
+            let mut out_rows: [Option<&mut [f32]>; ACT_GROUP] = Default::default();
             for (i, b) in (b0..b1).enumerate() {
                 // SAFETY: row `b` of the float scratch belongs to this group,
                 // claimed by this worker only.
-                let out_row = unsafe { ov.chunk(b * n, n) };
-                quant(b, &mut rows[i], out_row);
+                out_rows[i] = Some(unsafe { ov.chunk(b * n, n) });
+            }
+            for (i, b) in (b0..b1).enumerate() {
+                // SAFETY: `out_rows[i]` was claimed by this group alone above;
+                // no other worker can write it while this closure runs.
+                quant(
+                    b,
+                    &mut rows[i],
+                    out_rows[i].as_deref_mut().expect("a claimed float row"),
+                );
             }
             // SAFETY: group `g`'s ranges in q, d and sum256 are disjoint from
             // those of every other group in this fill, and the slices do not
@@ -292,15 +319,21 @@ pub fn for_q8_prefill_groups<F>(
                     sums.chunk(g * n_sb * ACT_GROUP, n_sb * ACT_GROUP),
                 )
             };
-            fill_group_q8_only_rows(qg, dg, sg, rows, n_sb);
+            if direct {
+                // SAFETY: `out_rows[t]` is the group's own claimed float row,
+                // just filled by `quant`; its bytes are read only here.
+                fill_q8_only_from_f32(qg, dg, sg, n_sb, |t| {
+                    out_rows.get(t).and_then(|r| r.as_deref())
+                });
+            } else {
+                fill_group_q8_only_rows(qg, dg, sg, rows, n_sb);
+            }
         }
     };
 
     if !parallel || pool.width() <= 1 {
         run_groups(0, groups);
-        return;
-    }
-    if let Sched::Dynamic(c) = sched {
+    } else if let Sched::Dynamic(c) = sched {
         // `row_sched_group4` gives a chunk in *rows*, rounded to whole groups;
         // claim that many four-row groups. A chunk of one or two groups keeps
         // the twelve workers busy instead of letting the fast ones take all of
@@ -320,6 +353,16 @@ pub fn for_q8_prefill_groups<F>(
             let (g0, g1) = crate::pool::share(groups, wk, nw);
             run_groups(g0, g1);
         });
+    }
+    if direct {
+        // The flag is only for this join: the same activations are refilled by
+        // later layers, some of which read the ordinary layouts again.
+        // SAFETY: `pool.run` has joined (or we never forked), so no worker holds
+        // a row of `aw`. `window_mut` is used rather than `chunk` so the reset
+        // does not claim ranges the groups already claimed in this epoch.
+        for a in unsafe { aw.window_mut(0, nb) }.iter_mut() {
+            a.q8k_only = false;
+        }
     }
 }
 

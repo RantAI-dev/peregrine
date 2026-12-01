@@ -491,6 +491,38 @@ impl MatKernels {
     /// (`crates/peregrine-kernels/src/kqsimd.rs`'s and `neon.rs`'s tests), so this
     /// choice moves time, never a number.
     pub fn q8k_gemm(&self, form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, out: &mut [f32]) {
+        self.q8k_gemm_impl(form, n_sb, crate::kq8::Q8K_GROUPS, acts, nb, out)
+    }
+
+    /// [`MatKernels::q8k_gemm`] for a matrix row `n_cols` weights wide. A row that
+    /// stops inside its last 256-weight super-block skips the padded groups there;
+    /// those groups multiply zero weights by zero activations and move no bit.
+    pub fn q8k_gemm_cols(
+        &self,
+        form: &[u8],
+        n_sb: usize,
+        n_cols: usize,
+        acts: &KqActs,
+        nb: usize,
+        out: &mut [f32],
+    ) {
+        assert_eq!(
+            n_sb,
+            n_cols.div_ceil(crate::kq8::Q8K_WEIGHTS),
+            "the form's super-blocks must cover the row"
+        );
+        self.q8k_gemm_impl(form, n_sb, crate::kq8::last_groups(n_cols), acts, nb, out)
+    }
+
+    fn q8k_gemm_impl(
+        &self,
+        form: &[u8],
+        n_sb: usize,
+        groups: usize,
+        acts: &KqActs,
+        nb: usize,
+        out: &mut [f32],
+    ) {
         assert!(
             form.len() >= n_sb * crate::kq8::Q8K_SIZE,
             "the form holds fewer than n_sb super-blocks"
@@ -503,15 +535,15 @@ impl MatKernels {
         #[cfg(all(target_arch = "x86_64", feature = "fmt-kquant"))]
         {
             if crate::kqsimd::have_zmm512() {
-                // SAFETY: `have_zmm512()` checked; `q8k_gemm_zmm` checks the same
-                // bounds this wrapper does.
-                unsafe { crate::kqsimd::q8k_gemm_zmm(form, n_sb, acts, nb, out) };
+                // SAFETY: `have_zmm512()` checked; `q8k_gemm_zmm_cols` checks the
+                // same bounds this wrapper does.
+                unsafe { crate::kqsimd::q8k_gemm_zmm_cols(form, n_sb, groups, acts, nb, out) };
                 return;
             }
             if crate::kqsimd::have_avx2() {
-                // SAFETY: `have_avx2()` checked; `q8k_gemm_avx2` checks the same
-                // bounds this wrapper does.
-                unsafe { crate::kqsimd::q8k_gemm_avx2(form, n_sb, acts, nb, out) };
+                // SAFETY: `have_avx2()` checked; `q8k_gemm_avx2_cols` checks the
+                // same bounds this wrapper does.
+                unsafe { crate::kqsimd::q8k_gemm_avx2_cols(form, n_sb, groups, acts, nb, out) };
                 return;
             }
         }
@@ -525,7 +557,7 @@ impl MatKernels {
                 return;
             }
         }
-        crate::kq8::gemm_q8k(form, n_sb, acts, nb, out)
+        crate::kq8::gemm_q8k_groups(form, n_sb, groups, acts, nb, out)
     }
 
     /// Sixteen output rows — two adjacent tiles of the form — against a batch of

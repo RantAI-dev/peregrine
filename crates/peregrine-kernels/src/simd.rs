@@ -1957,6 +1957,44 @@ pub unsafe fn quantize32(x: *const f32, inv: f32, out: *mut i8) {
     _mm256_storeu_si256(out as *mut __m256i, c);
 }
 
+/// `quantize32`'s sixteen-lane twin: `out[i] = clamp(round(x[i] · inv), ±127)`.
+///
+/// This is the AVX-512 body of the direct f32 → q8k fill (Wave B). It is built from
+/// the very same constants and operation order as [`quantize32`] — the half-away-from-zero
+/// rebuild is identical (`trunc(|y|) + (frac ≥ 0.5)`, sign put back), and the saturating
+/// i32 → i8 narrowing replaces the AVX2 pack/permute with one `VPMOVDB`. Lane `i` of
+/// this routine has the same bits as lane `i` of the eight-lane one for every input,
+/// which the `quantize16_zmm_matches_quantize32_bit_for_bit` unit test pins.
+///
+/// # Safety
+/// AVX-512F must be available; `x` must point at 16 readable floats and `out` at 16
+/// writable bytes.
+#[target_feature(enable = "avx512f")]
+pub unsafe fn quantize16_zmm(x: *const f32, inv: f32, out: *mut i8) {
+    let vinv = _mm512_set1_ps(inv);
+    let sign = _mm512_set1_ps(-0.0);
+    let half = _mm512_set1_ps(0.5);
+    let one = _mm512_set1_ps(1.0);
+    let hi = _mm512_set1_ps(127.0);
+    let lo = _mm512_set1_ps(-127.0);
+
+    let y = _mm512_mul_ps(_mm512_loadu_ps(x), vinv);
+    let ay = _mm512_andnot_ps(sign, y);
+    // `_MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC` — `VROUNDPS`'s truncation, the same
+    // immediate `quantize32` passes to `_mm256_round_ps`.
+    let t = _mm512_roundscale_ps(ay, 11);
+    let up = _mm512_maskz_mov_ps(
+        _mm512_cmp_ps_mask(_mm512_sub_ps(ay, t), half, _CMP_GE_OQ),
+        one,
+    );
+    let r = _mm512_or_ps(_mm512_add_ps(t, up), _mm512_and_ps(y, sign));
+    let clamped = _mm512_min_ps(_mm512_max_ps(r, lo), hi);
+    let iv = _mm512_cvttps_epi32(clamped);
+    // `VPMOVDB` narrows the sixteen clamped i32 lanes to sixteen i8 bytes in a
+    // `__m128i`; store exactly those 16 bytes, never a 64-byte ZMM spill.
+    _mm_storeu_si128(out as *mut __m128i, _mm512_cvtepi32_epi8(iv));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2188,6 +2226,51 @@ mod tests {
                 (&b.sums, &b.sums16, &b.lane_sums)
             );
             assert_eq!((&a.qk, &a.dk, &a.bsums), (&b.qk, &b.dk, &b.bsums));
+        }
+    }
+
+    /// The sixteen-lane body of Wave B's direct quantisation must produce exactly
+    /// the codes the eight-lane body does, lane for lane, including the half-way
+    /// cases and the clamp. This is the proof that skipping the AVX2 `quantize32`
+    /// cannot move a single byte of the interleaved `KqActs`.
+    #[test]
+    fn quantize16_zmm_matches_quantize32_bit_for_bit() {
+        if !crate::cpu_has!("avx512f") || !have_avx2() {
+            return;
+        }
+        let mut s = 0x0bad_c0de_5eed_1234u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for trial in 0..300 {
+            let mut x: Vec<f32> = (0..16)
+                .map(|_| ((rnd() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 8.0)
+                .collect();
+            if trial % 4 == 0 {
+                x[..4].copy_from_slice(&[0.0, -0.0, 0.5, -2.5]);
+            }
+            if trial % 7 == 0 {
+                x[8] = 127.5;
+                x[9] = -127.5;
+            }
+            // A scale in (0, 1]: exactly the `inv` a 256-block quantiser produces.
+            let inv = if trial % 11 == 0 {
+                0.0
+            } else {
+                ((rnd() % 1000) as f32 / 1000.0).max(0.001)
+            };
+            let mut wide = [0i8; 16];
+            // SAFETY: AVX2 and AVX-512F checked above; 16 readable floats and two
+            // 16-byte code buffers are in scope for every call.
+            unsafe {
+                quantize32(x.as_ptr(), inv, wide.as_mut_ptr());
+                let mut lanes = [0i8; 16];
+                quantize16_zmm(x.as_ptr(), inv, lanes.as_mut_ptr());
+                assert_eq!(lanes, wide, "trial {trial}: inv {inv}, x {x:?}");
+            }
         }
     }
 

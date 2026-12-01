@@ -842,6 +842,11 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     debug_assert_eq!(gate.len(), up.len());
     #[cfg(target_arch = "x86_64")]
     {
+        if crate::cpu_has!("avx512f") && vector_ok() {
+            // SAFETY: AVX-512F, AVX2 and FMA checked; `exp16` is `exp8` lane for
+            // lane, so the 16-wide body has the eight-wide body's bits.
+            return unsafe { swiglu_zmm(gate, up) };
+        }
         if vector_ok() {
             // SAFETY: features checked; lengths equal.
             return unsafe { swiglu_avx2(gate, up) };
@@ -856,6 +861,47 @@ pub fn swiglu(gate: &mut [f32], up: &[f32]) {
     }
     for (g, &u) in gate.iter_mut().zip(up) {
         *g = (*g / (1.0 + det_exp(-*g))) * u;
+    }
+}
+
+/// SwiGLU in place, sixteen lanes at a time on [`exp16`] — the AVX-512 twin of
+/// [`swiglu_avx2`]. Every lane uses the same `exp` polynomial, the same reciprocal
+/// and the same multiply order, only twice as wide; the padded tail goes through
+/// `exp16` too, so an element's bits never depend on where a row was split across
+/// workers.
+///
+/// # Safety
+/// AVX-512F, AVX2 and FMA must be available; `gate` and `up` must be equal lengths.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn swiglu_zmm(gate: &mut [f32], up: &[f32]) {
+    let one = _mm512_set1_ps(1.0);
+    let mut i = 0;
+    while i + 16 <= gate.len() {
+        let x = _mm512_loadu_ps(gate.as_ptr().add(i));
+        let e = exp16(_mm512_sub_ps(_mm512_setzero_ps(), x));
+        let silu = _mm512_div_ps(x, _mm512_add_ps(one, e));
+        _mm512_storeu_ps(
+            gate.as_mut_ptr().add(i),
+            _mm512_mul_ps(silu, _mm512_loadu_ps(up.as_ptr().add(i))),
+        );
+        i += 16;
+    }
+    if i < gate.len() {
+        let rem = gate.len() - i;
+        let mut g = [0.0f32; 16];
+        let mut u = [0.0f32; 16];
+        g[..rem].copy_from_slice(&gate[i..]);
+        u[..rem].copy_from_slice(&up[i..]);
+        let x = _mm512_loadu_ps(g.as_ptr());
+        let e = exp16(_mm512_sub_ps(_mm512_setzero_ps(), x));
+        let silu = _mm512_div_ps(x, _mm512_add_ps(one, e));
+        let mut out = [0.0f32; 16];
+        _mm512_storeu_ps(
+            out.as_mut_ptr(),
+            _mm512_mul_ps(silu, _mm512_loadu_ps(u.as_ptr())),
+        );
+        gate[i..].copy_from_slice(&out[..rem]);
     }
 }
 
@@ -3114,6 +3160,44 @@ mod tests {
             };
             for (i, &x) in chunk.iter().enumerate() {
                 assert_eq!(got[i].to_bits(), exp_scalar(x).to_bits(), "exp({x})");
+            }
+        }
+    }
+
+    /// The 16-wide body must be the 8-wide one lane for lane, including its padded
+    /// tail: a feed-forward row split across workers must get the same bits either way.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn swiglu_zmm_is_swiglu_avx2_bit_for_bit() {
+        if !crate::cpu_has!("avx512f") || !vector_ok() {
+            eprintln!("skipped: no AVX-512F or AVX2+FMA");
+            return;
+        }
+        for n in [1usize, 7, 8, 15, 16, 17, 31, 32, 33, 255, 1024, 4864] {
+            let g0 = prng(41 + n as u64, n, -12.0, 12.0);
+            let up = prng(43 + n as u64, n, -3.0, 3.0);
+            // SAFETY: AVX2 and AVX-512F checked above, equal lengths.
+            let (mut wide, narrow) = unsafe {
+                let mut wide = g0.clone();
+                let mut narrow = g0.clone();
+                swiglu_zmm(&mut wide, &up);
+                swiglu_avx2(&mut narrow, &up);
+                (wide, narrow)
+            };
+            for i in 0..n {
+                assert_eq!(wide[i].to_bits(), narrow[i].to_bits(), "n={n} i={i}");
+            }
+            // Whatever the split, the same element must still land on the same bits.
+            for w in 1..=5usize {
+                wide.copy_from_slice(&g0);
+                for k in 0..w {
+                    let (lo, hi) = (n * k / w, n * (k + 1) / w);
+                    // SAFETY: AVX-512F checked; the slices are equal lengths.
+                    unsafe { swiglu_zmm(&mut wide[lo..hi], &up[lo..hi]) };
+                }
+                for i in 0..n {
+                    assert_eq!(wide[i].to_bits(), narrow[i].to_bits(), "n={n} w={w} i={i}");
+                }
             }
         }
     }

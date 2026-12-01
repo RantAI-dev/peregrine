@@ -81,6 +81,24 @@ fn wide_prefill_chunk(threads: usize) -> usize {
     })
 }
 
+/// The wide chunk of a **long** fast-prompt pass (Wave E): 512 on x86-64, where
+/// halving the number of passes saves more weight traffic than the wider
+/// activation working set costs. An explicit `PEREGRINE_PREFILL_CHUNK` forces
+/// this chunk too; a tier without the measured win keeps [`wide_prefill_chunk`].
+fn long_wide_prefill_chunk(threads: usize) -> usize {
+    crate::options::get().prefill_chunk.unwrap_or_else(|| {
+        if crate::options::get().fast_prompt && cfg!(target_arch = "x86_64") {
+            crate::options::LONG_WIDE_CHUNK_DEFAULT_FAST
+        } else {
+            crate::options::wide_chunk_default_for_mode(
+                crate::cpu::resolved(),
+                crate::options::get().fast_prompt,
+            )
+        }
+        .max(crate::options::prefill_chunk_default_for(threads))
+    })
+}
+
 /// Users served at once by default. Above the machine's roofline ridge (about seven rows) another user adds no
 /// throughput, and every user's own tokens arrive more slowly, so this is deliberately below it.
 pub const DEFAULT_MAX_SLOTS: usize = 4;
@@ -649,6 +667,9 @@ pub struct Engine {
     /// The prompt tokens one pass carries when no slot is decoding (S5.1): the same read, wider,
     /// because no decoding user is waiting behind it.
     wide_chunk: usize,
+    /// The wide chunk for a prompt longer than `LONG_PROMPT` (Wave E): 512 on x86-64,
+    /// where fewer passes over the weights pay for the larger activation working set.
+    long_wide_chunk: usize,
     /// The rows one weight pass carries for work that never decodes: pooled and label slots
     /// (S4.9b, `PEREGRINE_PASS_ROWS`).
     pass_rows: usize,
@@ -941,6 +962,16 @@ impl Engine {
         // The same, for a pass with no decode row beside it (S5.1): never narrower than the
         // chunk, never wider than the scratch's row limit.
         let wide_chunk = wide_chunk.clamp(prefill_chunk, crate::options::MAX_PREFILL_CHUNK);
+        // Wave E: a long fast prompt takes wider passes than a short one; an explicit
+        // chunk still forces one width for both. An engine whose context cannot
+        // reach `LONG_PROMPT` keeps the narrow scratch — sizing it for 512 rows
+        // costs cache on a short prompt that can never use the wider pass.
+        let long_wide_chunk = if max_ctx > LONG_PROMPT {
+            long_wide_prefill_chunk(threads)
+        } else {
+            wide_chunk
+        }
+        .clamp(wide_chunk, crate::options::MAX_PREFILL_CHUNK);
         // The rows one non-decoding pass carries (S4.9b). A bidirectional model schedules
         // whole texts, so its budget is the same number but a longer text still runs alone.
         let budget_rows = pass_rows
@@ -969,6 +1000,7 @@ impl Engine {
         // row limit into blocks, so this is bounded by the pass budget, not by that limit.
         let chat_rows = prefill_chunk
             .max(wide_chunk)
+            .max(long_wide_chunk)
             .max(SCRATCH_CHUNK)
             .max(LONG_PROMPT_CHUNK)
             + max_slots;
@@ -1028,6 +1060,7 @@ impl Engine {
             kv_prec,
             prefill_chunk,
             wide_chunk,
+            long_wide_chunk,
             pass_rows: budget_rows,
             fast_prompt: crate::options::get().fast_prompt,
             constrain_fast_forward: true,
@@ -2612,7 +2645,7 @@ impl Engine {
         // long prompt is read in larger pieces either way (`LONG_PROMPT_CHUNK`).
         let chunk = if dec.is_empty() {
             if long_waiting {
-                LONG_PROMPT_CHUNK.max(self.wide_chunk)
+                LONG_PROMPT_CHUNK.max(self.long_wide_chunk)
             } else {
                 self.wide_chunk
             }
@@ -2935,6 +2968,10 @@ impl Engine {
         let width = if s.wants_tokens() {
             if other_decoding {
                 self.prefill_chunk
+            } else if last > LONG_PROMPT {
+                // Wave E: a long prompt's passes stream the weights fewer times;
+                // a short one keeps the 256-row pass that stays in cache.
+                self.long_wide_chunk
             } else {
                 self.wide_chunk
             }

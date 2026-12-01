@@ -292,30 +292,33 @@ pub fn resid_norm_rows_q8_prefill(
     assert!(xb.len() >= nb * n, "the norm rows are too short");
     assert!(acts.len() >= nb, "the activation rows are too short");
     let parallel = nb >= ROW_PARALLEL && pool.width() > 1;
-    // The driver hands row `b` of `x` exclusively to one closure call; the same
-    // call owns row `b` of `xb`. `Disjoint` is Sync, so this stays inside the
-    // project's checked-disjoint abstraction instead of bespoke raw pointers.
-    let xb_d = Disjoint::new(&mut xb[..nb * n]);
+    // The driver hands row `b` of `xb` (its `out` buffer) exclusively to one
+    // closure call; the residual add still writes row `b` of `x`, through its own
+    // checked-disjoint view. The normalised row lands in `out`, so the direct
+    // q8k fill reads exactly the bytes `a.fill` used to read here. `Disjoint` is
+    // Sync, so this stays inside the project's checked-disjoint abstraction
+    // instead of bespoke raw pointers.
+    let x_d = Disjoint::new(&mut x[..nb * n]);
     for_q8_prefill_groups(
         pool,
         parallel,
         acts,
         kq,
-        x,
+        xb,
         nb,
         n,
         padded,
         crate::blocks::par::row_sched_group4(nb, pool.width()),
-        |b, a, xrow| {
+        |b, a, xb_row| {
+            // SAFETY: `for_q8_prefill_groups` gives this call exclusive ownership of
+            // row `b` of `x`; the `n` elements of row `b` of `xb` are the driver's
+            // own claim, and the asserts above bound `b * n + n` by both buffers.
+            let xrow = unsafe { x_d.chunk(b * n, n) };
             crate::prof::time(crate::prof::Slot::Resid, || {
                 for (v, r) in xrow.iter_mut().zip(&resid[b * d..(b + 1) * d]) {
                     *v += *r;
                 }
             });
-            // SAFETY: `for_q8_prefill_groups` gives this call exclusive ownership of
-            // row `b` of `x`; the `n` elements of row `b` of `xb` are disjoint from
-            // every other row's, and the asserts above bound `b * n + n` by `xb.len()`.
-            let xb_row = unsafe { xb_d.chunk(b * n, n) };
             crate::prof::time(crate::prof::Slot::Norm, || {
                 rmsnorm_into(w, weight, eps, xrow, xb_row)
             });
@@ -942,11 +945,25 @@ mod tests {
                             assert_eq!(bits(&x_fused), bits(&x_ref), "x nb={nb} t={threads}");
                             assert_eq!(bits(&xb_fused), bits(&xb_ref), "xb nb={nb} t={threads}");
                             for b in 0..nb {
-                                assert_eq!(
-                                    act_bits(&acts_fused[b]),
-                                    act_bits(&acts_ref[b]),
-                                    "acts b={b}"
-                                );
+                                if acts_fused[b].q.is_empty() && acts_fused[b].qk.is_empty() {
+                                    // Wave B builds no per-row layouts at all: the
+                                    // interleaved kq buffers compared next are the
+                                    // whole result this path promises bit-identical.
+                                    assert_eq!(acts_fused[b].n, acts_ref[b].n, "n b={b}");
+                                    assert!(
+                                        acts_fused[b].q.is_empty()
+                                            && acts_fused[b].qk.is_empty()
+                                            && acts_fused[b].dk.is_empty()
+                                            && acts_fused[b].bsums.is_empty(),
+                                        "b={b}: the direct path must not fill unused layouts"
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        act_bits(&acts_fused[b]),
+                                        act_bits(&acts_ref[b]),
+                                        "acts b={b}"
+                                    );
+                                }
                             }
                             assert_eq!(kq_fused.q, kq_ref.q, "q8 codes nb={nb} t={threads}");
                             assert_eq!(

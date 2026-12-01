@@ -147,6 +147,12 @@ pub struct QuantAct {
     /// reads the f32 rows (a pure F32/F16/BF16 file), where the codes would be
     /// produced and never read (S4.9h).
     pub quantize: bool,
+    /// Wave B: this row's per-256 form is built straight from the f32 activation by
+    /// `kq::fill_q8_only_from_f32`, inside the same fork–join that computed the row.
+    /// No kernel of a q8-only prefill block reads `q`/`d`/`sums`/`qk`/`dk`/`bsums` on
+    /// this path, so `fill` only records the width. Set by
+    /// `peregrine_core::blocks::par::for_q8_prefill_groups` when its preconditions hold.
+    pub q8k_only: bool,
     /// Build the per-256 layout (`qk`, `dk`, `bsums`) in `fill`. Set from the model's
     /// weight formats ([`Format::reads_k_layout`]): a model whose matmuls are all
     /// 32- or 128-weight formats never reads it, and the fill is a second, serial
@@ -215,6 +221,7 @@ impl QuantAct {
             t1sc: Vec::new(),
             keep_f32: false,
             quantize: true,
+            q8k_only: false,
             k_layout: true,
             pad_k_layout: false,
         }
@@ -279,6 +286,7 @@ impl QuantAct {
         self.xf.extend_from_slice(&src.xf);
         self.keep_f32 = src.keep_f32;
         self.quantize = src.quantize;
+        self.q8k_only = src.q8k_only;
         self.k_layout = src.k_layout;
         self.pad_k_layout = src.pad_k_layout;
     }
@@ -499,6 +507,13 @@ impl QuantAct {
         if self.keep_f32 {
             self.xf.clear();
             self.xf.extend_from_slice(x);
+        }
+        if self.q8k_only {
+            // Wave B: `kq::fill_q8_only_from_f32` built this row's only layout in
+            // the fork–join that produced `x`; there is no per-32 or per-256
+            // quantisation left to do here.
+            self.n = x.len();
+            return;
         }
         if !self.quantize {
             // No matrix of this model reads a quantised row (S4.9h): the f32 copy

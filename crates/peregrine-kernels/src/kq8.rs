@@ -100,6 +100,20 @@ pub const Q8K_GROUPS: usize = 32;
 pub const Q8K_SIZE: usize = 2112;
 /// The bytes of codes in one super-block of the form.
 pub const Q8K_CODES: usize = 2048;
+
+/// The number of eight-weight groups a row of `n_cols` weights actually uses in the
+/// last super-block (1..=32). A row that ends on a 256 boundary uses all 32; widths
+/// such as Qwen 2.5 0.5B's 896 use 16 in their last block.
+///
+/// The form stores the missing codes as `0 + 128 = 128` and the padded activation
+/// bytes are zero, so skipping `g >= last_groups` subtracts only zero products and
+/// leaves every int32 lane bit-identical (the `+128·Σa` bias uses `sum256`, whose
+/// padded lanes are zero too).
+#[inline]
+pub fn last_groups(n_cols: usize) -> usize {
+    assert!(n_cols > 0, "a row has at least one weight");
+    (n_cols - 1) % Q8K_WEIGHTS / 8 + 1
+}
 /// The byte offset of the eight rows' scales within one super-block of the form.
 pub const Q8K_D: usize = Q8K_CODES;
 
@@ -494,6 +508,22 @@ pub fn build_q5_0(tile: &[u8], n_blk: usize, form: &mut [u8]) {
 /// If `row` is not one of the eight rows, `arow` is not a filled activation row,
 /// or either buffer is shorter than `n_sb` super-blocks.
 pub fn dot_q8k(form: &[u8], n_sb: usize, row: usize, acts: &KqActs, arow: usize) -> f32 {
+    dot_q8k_groups(form, n_sb, Q8K_GROUPS, row, acts, arow)
+}
+
+/// [`dot_q8k`] with the last super-block limited to its `groups` live eight-weight
+/// groups. All earlier super-blocks always use all [`Q8K_GROUPS`].
+/// Groups past `groups` contribute zero (zero padded weight code × zero padded
+/// activation code), so the result is bit-identical to the full loop.
+pub fn dot_q8k_groups(
+    form: &[u8],
+    n_sb: usize,
+    groups: usize,
+    row: usize,
+    acts: &KqActs,
+    arow: usize,
+) -> f32 {
+    assert!((1..=Q8K_GROUPS).contains(&groups), "1..=32 groups");
     assert!(row < Q8K_ROWS, "a tile holds eight rows");
     assert!(
         form.len() >= n_sb * Q8K_SIZE,
@@ -514,7 +544,8 @@ pub fn dot_q8k(form: &[u8], n_sb: usize, row: usize, acts: &KqActs, arow: usize)
                 .expect("four bytes"),
         );
         let mut s = 0i32;
-        for g in 0..Q8K_GROUPS {
+        let gend = if sb + 1 == n_sb { groups } else { Q8K_GROUPS };
+        for g in 0..gend {
             for k in 0..8 {
                 let c = form[code_at(sb, g, row, k)] as i32 - 128;
                 let a = acts.q[(ag * n_sb + sb) * 1024 + g * 32 + at * 8 + k] as i32;
@@ -582,6 +613,18 @@ pub fn dot_q8k_plain(form: &[u8], n_sb: usize, row: usize, act: &QuantAct) -> f3
 /// If `nb` exceeds the activation's rows, the form is shorter than `n_sb`
 /// super-blocks, or `out` is shorter than `nb · 8`.
 pub fn gemm_q8k(form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, out: &mut [f32]) {
+    gemm_q8k_groups(form, n_sb, Q8K_GROUPS, acts, nb, out)
+}
+
+/// [`gemm_q8k`] with the last super-block limited to its `groups` live groups.
+pub fn gemm_q8k_groups(
+    form: &[u8],
+    n_sb: usize,
+    groups: usize,
+    acts: &KqActs,
+    nb: usize,
+    out: &mut [f32],
+) {
     assert!(
         form.len() >= n_sb * Q8K_SIZE,
         "the form holds fewer than n_sb super-blocks"
@@ -597,7 +640,7 @@ pub fn gemm_q8k(form: &[u8], n_sb: usize, acts: &KqActs, nb: usize, out: &mut [f
     );
     for b in 0..nb {
         for row in 0..Q8K_ROWS {
-            out[b * Q8K_ROWS + row] = dot_q8k(form, n_sb, row, acts, b);
+            out[b * Q8K_ROWS + row] = dot_q8k_groups(form, n_sb, groups, row, acts, b);
         }
     }
 }

@@ -730,7 +730,7 @@ fn matmul_block(
                                 // super-blocks reads the padded activation buffer.
                                 // X04: the padded fill now reuses `kq` too, so
                                 // there is no separate scratch buffer to choose.
-                                mk.q8k_gemm(form, form_sb, kq, nb, out);
+                                mk.q8k_gemm_cols(form, form_sb, n, kq, nb, out);
                             } else {
                                 match j.w.kind {
                                     Format::Q5_0 => {
@@ -872,7 +872,7 @@ fn matmul_block(
                                 let out = &mut blk[..KQ_TILE_ROWS * nb];
                                 // X04: the padded fill now reuses `kq` too, so
                                 // there is no separate scratch buffer to choose.
-                                mk.q8k_gemm(form, form_sb, kq, nb, out);
+                                mk.q8k_gemm_cols(form, form_sb, n, kq, nb, out);
                                 let lo = r.max(t * KQ_TILE_ROWS) - t * KQ_TILE_ROWS;
                                 let hi = rz.min((t + 1) * KQ_TILE_ROWS) - t * KQ_TILE_ROWS;
                                 let u = Untiler {
