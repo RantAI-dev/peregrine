@@ -25,11 +25,12 @@ compared with OpenVINO, ONNX Runtime, fastembed and text-embeddings-inference. W
   llama.cpp fork across x86-64 (AVX-512 and AVX2) and ARM64 (NEON). Upstream llama.cpp cannot load
   `PQ2_0` files, so PrismML's fork is the comparison engine for ternary models.
 
-- **Against ik_llama.cpp, prompt processing is behind — but v0.4.0's `--fast-prompt` nearly closes
-  it.** On the desktop the fork's defaults are about twice as fast as Peregrine's exact engine
-  (Peregrine at 0.39-0.58×); the opt-in fast pass is **1.31–1.71×** Peregrine's exact default and
-  **0.91–0.99×** the fork's `-rtr` path, reaching parity at Llama 3.2 1B 4096/12 (0.993×). Decode is
-  level (0.89-1.06×) and Peregrine is ahead with 10 users (1.05-3.09×). See
+- **Against ik_llama.cpp, exact prompt processing is behind — and v0.4.1's `--fast-prompt` now
+  beats `-rtr` on Llama 3.2 1B and Qwen3 1.7B.** On the desktop the fork's defaults are about twice
+  as fast as Peregrine's exact engine (Peregrine at 0.39–0.58×); the opt-in fast pass beats
+  `ik_llama.cpp -rtr` on 4 of 6 measured cells (**1.004–1.056×** on Llama 3.2 1B and Qwen3 1.7B),
+  ties Qwen 2.5 0.5B at 4096/12 (**0.998×**), and trails only Qwen 2.5 0.5B at 512/12 (**0.963×**).
+  Decode is level (0.89–1.06×) and Peregrine is ahead with 10 users (1.05–3.09×). See
   [Against ik_llama.cpp](#against-ik_llamacpp-desktop-avx-512).
 
 - **Embeddings and decisions: fastest engine in 85 of 104 embedding cells and all nine decision cells on
@@ -173,6 +174,28 @@ tables above because it trades accuracy for speed. Prompt tokens read their Q4_K
 weights on AVX-512 (v0.4.0) from an 8-bit copy built at load, and on AVX-512 a prompt row's
 attention is computed in the mode's own tiled summation order too (S5.4j); generated rows keep the
 exact kernels and the exact attention on every tier.
+
+**v0.4.1, 2026-12-01, commit `3a31acd6` — 3-way same-window sweep vs v0.4.0 and `ik_llama.cpp -rtr`.**
+Desktop (AMD Ryzen AI 9 HX 370, 12 physical cores), pinned `taskset -c 0-23`, 12 threads, five
+interleaved rounds after two warm-ups (90 records total), medians, 1-minute load recorded per arm.
+Adds the unpadded short super-block tail in `q8k_gemm`, direct `f32 → KqActs` quantization, 16-lane
+AVX-512 `swiglu_zmm`, spill-free `FAST_ROWS = 8` fast attention, and 512-row chunks for long fast
+prompts (all bit-identical, zero `.golden` files changed):
+
+| Model | prompt / threads | v0.4.0 fast | **v0.4.1 fast** | ik (`-rtr`) | v0.4.1 ÷ v0.4.0 | **v0.4.1 ÷ ik `-rtr`** | load1 (v0.4.0 / v0.4.1 / ik) |
+|---|---|---:|---:|---:|---:|---:|---|
+| Llama 3.2 1B | 512 / 12 | 498.3 | **547.4** | 545.1 | **1.099×** | **1.004×** | 8.87 / 8.94 / 8.93 |
+| Llama 3.2 1B | 4096 / 12 | 382.3 | **391.2** | 370.4 | **1.023×** | **1.056×** | 8.76 / 9.39 / 9.88 |
+| Qwen3 1.7B | 512 / 12 | 350.9 | **372.1** | 370.5 | **1.060×** | **1.004×** | 9.02 / 8.39 / 8.33 |
+| Qwen3 1.7B | 4096 / 12 | 247.3 | **256.4** | 246.8 | **1.037×** | **1.039×** | 8.27 / 8.21 / 9.34 |
+| Qwen 2.5 0.5B | 4096 / 12 | 653.1 | **700.8** | 702.3 | **1.073×** | **0.998×** | 9.38 / 9.04 / 9.22 |
+| Qwen 2.5 0.5B | 512 / 12 | 1,013.5 | **1,062.7** | 1,103.7 | **1.049×** | 0.963× | 9.28 / 9.28 / 9.28 |
+
+**Cells below 1.0, named:** v0.4.1 gains **+2.3–9.9 %** over v0.4.0 across all six cells, beats
+`ik_llama.cpp -rtr` on **four of six** (Llama 3.2 1B and Qwen3 1.7B at both 512 and 4096,
+**1.004–1.056×**), ties Qwen 2.5 0.5B at 4096/12 (**0.998×**), and trails only Qwen 2.5 0.5B at
+512/12 (**0.963×**, where `d = 896` is dominated by Q5_0 blocks matching `ik`'s 16-row VNNI
+`q8_0_r16` kernel).
 
 **v0.4.0, 2026-11-29, commit `30458554` — post-merge AVX-512 sweep.** Desktop (AMD Ryzen AI 9 HX
 370, 12 physical cores), pinned with `taskset -c 0-23` (12 threads) or `taskset -c 0` (1 thread),

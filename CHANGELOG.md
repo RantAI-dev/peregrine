@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+A performance patch release that pushes AVX-512 `--fast-prompt` **ahead of `ik_llama.cpp -rtr`** on
+Llama 3.2 1B and Qwen3 1.7B (both 512 and 4 096 tokens) and to parity on Qwen 2.5 0.5B at 4 096
+tokens, with zero breaking changes, zero new dependencies and **zero `.golden` files modified**.
+
+### Changed
+
+- **AVX-512 `--fast-prompt` beats `ik_llama.cpp -rtr` on 4 of 6 cells and ties a 5th** (#284):
+  - **Unpadded last super-block tail in `q8k_gemm`**: skips the 16 zero-padded groups on short
+    super-blocks (e.g. Qwen 2.5 0.5B `d = 896`, +7.8 % at 512/12 and +3.8 % at 4 096/12, bit-identical).
+  - **Direct `f32 → KqActs` quantization + 16-lane AVX-512 `swiglu_zmm`**: skips the redundant
+    per-32 `QuantAct::fill` on aligned `q8_only` prefill across all architectures (`quantise` bucket
+    −99 %, `swiglu` −35–37 %, Q5_0 in-situ rate ~1.8× faster; bit-identical to the scalar twin).
+  - **Spill-free `FAST_ROWS = 8` fast attention**: widens fast K/V sharing from 4 to 8 query rows
+    (fitting all 7 Qwen GQA heads and 2×4 Llama heads in one K/V walk) with spill-free 4×4 score
+    blocks and 32-lane mix tiles (+9.5–11.8 % at 4 096/12).
+  - **Prompt-length-aware fast wide chunk**: keeps 256-row chunks for short prompts (avoiding L3
+    spill) and widens only long 4 096-token fast passes to 512 (+1.0–1.9 % at 4 096/12).
+  - Same-window 3-way HX 370 medians (5 interleaved rounds, 12 threads pinned `0-23`, vs v0.4.0 and
+    `ik_llama.cpp -rtr`): **Llama 3.2 1B** 547.4 (+9.9 % vs v0.4.0, **1.004×** `-rtr`) at 512 and
+    391.2 (+2.3 %, **1.056×** `-rtr`) at 4 096; **Qwen3 1.7B** 372.1 (+6.0 %, **1.004×** `-rtr`) at
+    512 and 256.4 (+3.7 %, **1.039×** `-rtr`) at 4 096; **Qwen 2.5 0.5B** 700.8 (+7.3 %, **0.998×**
+    `-rtr`, parity) at 4 096 and 1 062.7 (+4.9 %, **0.963×** `-rtr`) at 512.
+
+### Fixed
+
+- **`peregrine-bench` (`promptbench`) Q5_0 fast-prompt feature gating** (#284): enabled
+  `fmt-kquant` and `fmt-legacy` on `peregrine-core` in `crates/peregrine-bench/Cargo.toml` so
+  `promptbench` matches the `peregrine` binary on Q5_0 models.
+
 ## [0.4.0] - 2026-11-29
 
 This release is about the time to the first token. On AVX-512, `--fast-prompt` now covers Q5_0

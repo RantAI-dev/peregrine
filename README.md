@@ -36,7 +36,7 @@ peregrine tier      # the SIMD tier picked for this CPU: AVX-512, AVX2, or scala
 Pin a release or choose the install directory by passing arguments to `sh`:
 
 ```sh
-curl -fsSL https://peregrine.rantai.dev/install.sh | sh -s -- --version v0.4.0
+curl -fsSL https://peregrine.rantai.dev/install.sh | sh -s -- --version v0.4.1
 curl -fsSL https://peregrine.rantai.dev/install.sh | sh -s -- --prefix /usr/local
 peregrine upgrade            # self-update in place to the newest release
 ```
@@ -44,8 +44,8 @@ peregrine upgrade            # self-update in place to the newest release
 On Windows pass `-Version vX.Y.Z` to the script and `-InstallDir DIR` to choose the directory.
 
 The release archives on the [releases page](https://github.com/RantAI-dev/peregrine/releases) are
-`peregrine-v0.4.0-linux-x86_64.tar.gz`, `peregrine-v0.4.0-linux-aarch64.tar.gz`,
-`peregrine-v0.4.0-macos-aarch64.tar.gz` and `peregrine-v0.4.0-windows-x86_64.zip`; they contain
+`peregrine-v0.4.1-linux-x86_64.tar.gz`, `peregrine-v0.4.1-linux-aarch64.tar.gz`,
+`peregrine-v0.4.1-macos-aarch64.tar.gz` and `peregrine-v0.4.1-windows-x86_64.zip`; they contain
 portable binaries built for the baseline of each architecture. AVX-512, AVX2, AVX-VNNI, ARM NEON and
 i8mm are selected at run time, so one binary runs on every CPU of that architecture;
 `peregrine tier` prints what it picked. The macOS archive
@@ -96,7 +96,7 @@ Common flags (all are listed by `peregrine run --help`):
 | `--system TEXT` | A system message for the chat template |
 | `--chat-template NAME` | Render a named template when the file declares none |
 | `--kv f16\|f32\|i8` | KV-cache precision (default f16) |
-| `--fast-prompt` | Experimental, lossy and off by default (its accuracy bound is under review: see the design's section 4): prompt tokens read the weights of the formats whose 8-bit form beats this CPU tier's exact kernel (AVX-512: Q4_K, Q6_K and Q5_0; AVX2: Q6_K; a tier with no SIMD body: none, so the option changes nothing) from an 8-bit copy built at load, and on AVX-512 a prompt row's attention is computed in the mode's own (tiled) summation order too. **1.31–1.71× faster prompts on AVX-512** (up to **1,020 tok/s** on Qwen 2.5 0.5B and **595–615 tok/s** on Gemma 3 1B; **1.05–1.12×** on an AVX2 host). On Llama 3.2 1B Q4_K_M the prompt's logits move 0.0035 nats of mean KL divergence and 96.7 % of positions keep the same top token (report: `benchmarks/results/desktop-zen5-2026-11-13-s5.4j/`); generated rows keep the exact kernels and the exact attention, so a reply can still differ |
+| `--fast-prompt` | Experimental, lossy and off by default (its accuracy bound is under review: see the design's section 4): prompt tokens read the weights of the formats whose 8-bit form beats this CPU tier's exact kernel (AVX-512: Q4_K, Q6_K and Q5_0; AVX2: Q6_K; a tier with no SIMD body: none, so the option changes nothing) from an 8-bit copy built at load, and on AVX-512 a prompt row's attention is computed in the mode's own (tiled) summation order too. **1.31–1.71× faster prompts on AVX-512** (up to **1,063 tok/s** on Qwen 2.5 0.5B and **595–615 tok/s** on Gemma 3 1B; **1.004–1.056×** `ik_llama.cpp -rtr` on Llama 3.2 1B and Qwen3 1.7B; **1.05–1.12×** on an AVX2 host). On Llama 3.2 1B Q4_K_M the prompt's logits move 0.0035 nats of mean KL divergence and 96.7 % of positions keep the same top token (report: `benchmarks/results/desktop-zen5-2026-11-13-s5.4j/`); generated rows keep the exact kernels and the exact attention, so a reply can still differ |
 | `--no-thinking` | Answer without the reasoning block (reasoning models only) |
 | `--speculate` | Lossless prompt-lookup speculation (off by default) |
 | `--json` | Print one JSON object (text, token counts, prefill/decode tok/s, TTFT, wall time) |
@@ -389,17 +389,16 @@ fastembed and text-embeddings-inference):
   equal accuracy: bge-m3, EmbeddingGemma, Qwen3-Embedding and Nemotron 3.5 Embed are **1.18–1.62×**
   llama.cpp, and `/v1/systemone` decisions **1.33–1.84×**.
 
-- **Where Peregrine is behind:** the ik_llama.cpp fork still processes prompts about twice as fast
-  on the AVX-512 desktop with its defaults (Peregrine at 0.39–0.58×). Its repacked `-rtr` path is
-  faster still. The opt-in fast prompt mode closes most of the gap without changing the default
-  engine: in v0.4.0 `--fast-prompt` (lossy, off by default) is **1.31–1.71×** Peregrine's exact
-  prompt pass and **0.97–1.22×** ik_llama.cpp at its defaults, while remaining **0.91–0.99×** the
-  fork's `-rtr` path — reaching **0.993×** parity on Llama 3.2 1B at 4096/12 and **1,019.7 tok/s**
-  on Qwen 2.5 0.5B at 512/12. Its cost is 0.0035 nats of mean KL divergence on Llama 3.2 1B
-  (96.75 % same top token) and +957 MiB of memory; the 512/12 cell is still 0.942× `-rtr`. Decode
-  is level with ik (0.89–1.06×) and Peregrine is ahead with 10 users (1.05–3.09×). For embeddings,
-  OpenVINO and ONNX Runtime are faster on the two small BERT encoders at 128 and 512 tokens
-  (Peregrine at 0.85–0.99×).
+- **Where Peregrine is behind:** the ik_llama.cpp fork still processes prompts faster than
+  Peregrine's exact default engine on the AVX-512 desktop (Peregrine exact at 0.39–0.58×). The
+  opt-in fast prompt mode (`--fast-prompt`, lossy, off by default) closes and reverses that gap: in
+  v0.4.1 it beats `ik_llama.cpp -rtr` on **Llama 3.2 1B** (**1.004×** at 512/12, **1.056×** at
+  4096/12) and **Qwen3 1.7B** (**1.004×** at 512/12, **1.039×** at 4096/12), ties **Qwen 2.5 0.5B**
+  at 4096/12 (**0.998×**, 700.8 vs 702.3 tok/s), and trails only Qwen 2.5 0.5B at 512/12
+  (**0.963×**, 1,062.7 vs 1,103.7 tok/s). Its cost is 0.0035 nats of mean KL divergence on Llama
+  3.2 1B (96.75 % same top token) and +957 MiB of memory. Decode is level with ik (0.89–1.06×) and
+  Peregrine is ahead with 10 users (1.05–3.09×). For embeddings, OpenVINO and ONNX Runtime are
+  faster on the two small BERT encoders at 128 and 512 tokens (Peregrine at 0.85–0.99×).
 - **Also new in v0.4.0:** MoE prefill is **+12–25 %** and decode **+15–23 %** faster on AVX2
   (two barriers per layer instead of `2k`); serving checkpoints prefixes immediately after prefill,
   constrained decoding cuts forced JSON decode steps by **66.7 %**, and DSpark's drafter KV uses
