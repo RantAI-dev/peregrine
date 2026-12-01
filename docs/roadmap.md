@@ -161,13 +161,14 @@ a step of its own, none blocks using the release.
 | T04/T06/T07 – TTFT and speculation | immediate post-prefill prefix checkpointing, forced-token fast-forward (−66.7 % JSON decode steps), DSpark `f16` drafter KV (−50 % RAM, +2.6 % throughput) (#279) |
 | N01–N06 – ADR 0009 / macOS M4 Accelerate | opt-in NPU offload (`peregrine-npu`, `--npu` / `PEREGRINE_NPU`), Apple M4 Accelerate backend (`--features npu-accelerate`) for Llama, Qwen 2, Qwen 3, Gemma 3 and BERT: 1.51–1.58× CPU 8t / 6.2–6.9× CPU 1t; off by default, zero deps in default builds (#281) |
 | DFly2 foundation | `Needs::{target_kv, sparse_indices}`, `DraftContext`, `propose_with_ctx`, deterministic `attn::attend_indexed`, opt-in 3D expert repacking (`FORMAT_VERSION` 2 → 3) (#279) |
+| v0.4.1 – beat `ik_llama.cpp -rtr` | unpadded short super-block tail in `q8k_gemm`, direct `f32 → KqActs` quantization, 16-lane AVX-512 `swiglu_zmm`, spill-free `FAST_ROWS = 8` fast attention, long-prompt chunk 512: **1.004–1.056×** `-rtr` on Llama 3.2 1B and Qwen3 1.7B (512 & 4096), **0.998×** parity on Qwen 2.5 0.5B 4096, **0.963×** on Qwen 2.5 0.5B 512; zero `.golden` files changed (#284) |
 
 **Speed (the default engine and `--fast-prompt`)**
 
 | Item | Where it stands |
 |---|---|
-| S5.4q: `--fast-prompt` attention at long prompts | post-merge v0.4.0 (`30458554`): Llama 3.2 1B at 4096/12 is now **0.993×** ik_llama.cpp's `-rtr` (381.9 against 384.8 tok/s) — parity inside the run's spread; Qwen 2.5 0.5B at 4096/12 is 0.931×. Attention is still the larger share at 4 096 tokens against the fork's f16-key flash attention. Plan: more query rows per pass over a key tile, same bits (S5.4o's report, `docs/design/s5.4-fast-prompt.md` §5o) |
-| `--fast-prompt` at 512 tokens | post-merge v0.4.0: Llama 3.2 1B at 512/12 is **0.942×** `-rtr` (531.4 against 564.1 tok/s), Qwen 2.5 0.5B reaches **1,019.7 tok/s** at 512/12 but is 0.905× `-rtr`; the exact default gained 2.7–6.2 % in the same window |
+| S5.4q: `--fast-prompt` attention at long prompts | **closed on Llama 3.2 1B and Qwen3 1.7B in v0.4.1 (`3a31acd6`)**: spill-free `FAST_ROWS = 8` fast attention + 512-row long chunks put Llama 3.2 1B at **1.056×** `-rtr` (391.2 vs 370.4 tok/s), Qwen3 1.7B at **1.039×** (256.4 vs 246.8), and Qwen 2.5 0.5B at **0.998×** parity (700.8 vs 702.3) |
+| `--fast-prompt` at 512 tokens | v0.4.1 (`3a31acd6`): Llama 3.2 1B (**1.004×**, 547.4 vs 545.1) and Qwen3 1.7B (**1.004×**, 372.1 vs 370.5) now beat `-rtr`; only Qwen 2.5 0.5B remains behind at **0.963×** (1,062.7 vs 1,103.7 tok/s) |
 | `--fast-prompt` on ARM, Qwen 2.5 0.5B, one thread | 0.55 (512 tokens) and 0.63 (4 096) of ik_llama.cpp: the matmul at 512, int8 attention at 4 096 (S5.4n); every other ARM cell is at or above 1.0 |
 | `--fast-prompt` leaves "Experimental" | needs the owner's accuracy bound (0.0040 proposed), the KL check on thinking prompts, and tool calling measured with the mode on |
 | S5.4p: the padded Q5_0 activation layout per model | `kq8::PADDED_Q5_FORM` is process-wide: once one model builds a Q5_0 form with a short last super-block, every model's activations build the padded layout. It never changes a number (a matrix without a form never reads those codes); it costs other models in the same server a little prompt time |
