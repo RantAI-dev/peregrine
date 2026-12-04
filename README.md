@@ -36,7 +36,7 @@ peregrine tier      # the SIMD tier picked for this CPU: AVX-512, AVX2, or scala
 Pin a release or choose the install directory by passing arguments to `sh`:
 
 ```sh
-curl -fsSL https://peregrine.rantai.dev/install.sh | sh -s -- --version v0.4.1
+curl -fsSL https://peregrine.rantai.dev/install.sh | sh -s -- --version v0.4.2
 curl -fsSL https://peregrine.rantai.dev/install.sh | sh -s -- --prefix /usr/local
 peregrine upgrade            # self-update in place to the newest release
 ```
@@ -44,8 +44,8 @@ peregrine upgrade            # self-update in place to the newest release
 On Windows pass `-Version vX.Y.Z` to the script and `-InstallDir DIR` to choose the directory.
 
 The release archives on the [releases page](https://github.com/RantAI-dev/peregrine/releases) are
-`peregrine-v0.4.1-linux-x86_64.tar.gz`, `peregrine-v0.4.1-linux-aarch64.tar.gz`,
-`peregrine-v0.4.1-macos-aarch64.tar.gz` and `peregrine-v0.4.1-windows-x86_64.zip`; they contain
+`peregrine-v0.4.2-linux-x86_64.tar.gz`, `peregrine-v0.4.2-linux-aarch64.tar.gz`,
+`peregrine-v0.4.2-macos-aarch64.tar.gz` and `peregrine-v0.4.2-windows-x86_64.zip`; they contain
 portable binaries built for the baseline of each architecture. AVX-512, AVX2, AVX-VNNI, ARM NEON and
 i8mm are selected at run time, so one binary runs on every CPU of that architecture;
 `peregrine tier` prints what it picked. The macOS archive
