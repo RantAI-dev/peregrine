@@ -6,13 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
+A packaging release: Peregrine now ships as a multi-arch container image on GHCR. No engine,
+kernel or CLI changes, no breaking changes and no `.golden` files modified.
+
 ### Added
 
 - **Container image on GHCR**: a release tag now publishes `ghcr.io/rantai-dev/peregrine` as one
   multi-arch index (`linux/amd64`, `linux/arm64`), tagged `X.Y.Z`, `X.Y` and `latest`. Each
   architecture builds natively and is gated by running the image (`--help` and its run-time kernel
   tier) before anything is pushed. A pull request touching the `Dockerfile` builds and runs both
-  without pushing (`.github/workflows/image.yml`).
+  without pushing (`.github/workflows/image.yml`, #286).
+
+### Fixed
+
+- **`supply-chain` (cargo-deny) on `main`**: `pin-project-lite` 0.2.17 was yanked from crates.io;
+  the lock now pins 0.2.19 (#286).
 
 ## [0.4.1] - 2026-12-01
 
