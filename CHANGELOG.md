@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Container image on GHCR**: a release tag now publishes `ghcr.io/rantai-dev/peregrine` as one
+  multi-arch index (`linux/amd64`, `linux/arm64`), tagged `X.Y.Z`, `X.Y` and `latest`. Each
+  architecture builds natively and is gated by running the image (`--help` and its run-time kernel
+  tier) before anything is pushed. A pull request touching the `Dockerfile` builds and runs both
+  without pushing (`.github/workflows/image.yml`).
+
 ## [0.4.1] - 2026-12-01
 
 A performance patch release that pushes AVX-512 `--fast-prompt` **ahead of `ik_llama.cpp -rtr`** on

@@ -104,8 +104,10 @@ Work down the list; do not cut the tag until every line holds.
 - **v0.2.0 shipped the two Linux archives only**; v0.3.0 is the first release with all four and
   both installers. `scripts/install.sh` still tells a Mac pointed at v0.2.0 or older that the
   release has no macOS archive.
-- Container images are not in the first release (the Dockerfile ships first, an image publish comes
-  with it).
+- The tag also runs `image.yml`, which publishes `ghcr.io/rantai-dev/peregrine:X.Y.Z` (plus `X.Y`
+  and `latest`) for `linux/amd64` and `linux/arm64`, each built natively and run before the push.
+  v0.4.1 and older have no published image. The first push creates the GHCR package as private:
+  an org admin sets it to public once (package settings → Change visibility).
 
 ## The vanity download host
 
