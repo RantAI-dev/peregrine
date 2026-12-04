@@ -1,7 +1,7 @@
 # Release artefacts for a tag vX.Y.Z (docs/dev/releasing.md). Cutting a release is a human
 # action: pushing the tag is what runs this workflow, which builds, tests and uploads the
 # binaries and their checksums to the GitHub release. Nothing else publishes (crates stay
-# `publish = false`; there is no container push yet).
+# `publish = false`). The container image is published by image.yml on the same tag.
 #
 # The release ships linux-x86_64 (the portable x86-64 baseline with run-time ISA dispatch),
 # linux-aarch64, macos-aarch64 (Apple Silicon; ad-hoc signed, not notarised) and windows-x86_64

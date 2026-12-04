@@ -1,0 +1,127 @@
+# The container image for a tag vX.Y.Z: ghcr.io/rantai-dev/peregrine, one multi-arch index for
+# linux/amd64 and linux/arm64. Each architecture builds natively on its own runner (no QEMU: the
+# Rust build under emulation takes hours) from the same Dockerfile CI builds on every change, and
+# is gated by running the built image before anything is pushed. The binary dispatches its kernels
+# at run time (AVX2/AVX-512 or NEON), so one image per architecture serves every CPU generation.
+#
+# Tags on a release: `X.Y.Z`, `X.Y` and `latest`, all pointing at the same index. The per-arch
+# images are pushed by digest only; the merge job names them.
+#
+# A manual start, or a pull request touching the image, is a dry run: both architectures build and
+# run, nothing is pushed. Pushing is
+# guarded on a tag push, not on an input, as in release.yml.
+name: image
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  # A change to the image or this workflow builds and runs both architectures, without pushing.
+  pull_request:
+    paths: ["Dockerfile", ".github/workflows/image.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  IMAGE: ghcr.io/rantai-dev/peregrine
+  PUSH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux/amd64, arch: amd64 }
+          - { os: ubuntu-24.04-arm, platform: linux/arm64, arch: arm64 }
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: version
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="dev-${GITHUB_SHA::12}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      # Build into the local image store first, so the gate runs the exact image that is pushed
+      # (the push step reuses the build cache and produces the same layers).
+      - name: build (${{ matrix.platform }})
+        run: |
+          docker buildx build --platform ${{ matrix.platform }} \
+            --build-arg PEREGRINE_VERSION=${{ steps.v.outputs.version }} \
+            --cache-to type=local,dest=/tmp/buildcache,mode=max \
+            --load --tag peregrine:gate .
+      - name: run the image (entrypoint and the run-time kernel tier)
+        run: |
+          docker run --rm peregrine:gate --help > /dev/null
+          tier=$(docker run --rm --entrypoint /usr/local/bin/peregrine peregrine:gate tier | sed -n 's/^kernel tier   //p')
+          echo "kernel tier on this runner: $tier"
+          case "${{ matrix.arch }}" in
+            amd64) grep -q '^x86_64' <<< "$tier" ;;
+            arm64) grep -q '^aarch64' <<< "$tier" ;;
+          esac
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: push by digest
+        if: env.PUSH == 'true'
+        run: |
+          docker buildx build --platform ${{ matrix.platform }} \
+            --build-arg PEREGRINE_VERSION=${{ steps.v.outputs.version }} \
+            --cache-from type=local,src=/tmp/buildcache \
+            --output type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true \
+            --metadata-file meta.json .
+          digest=$(jq -r '."containerimage.digest"' meta.json)
+          [[ "$digest" == sha256:* ]]
+          mkdir -p digests && touch "digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.PUSH == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Names the two per-arch images as one index under X.Y.Z, X.Y and latest.
+  publish:
+    needs: [build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: create the multi-arch index
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [ "$(ls digests | wc -l)" = 2 ]
+          args=()
+          for d in digests/*; do args+=("${IMAGE}@sha256:$(basename "$d")"); done
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${v}" --tag "${IMAGE}:${v%.*}" --tag "${IMAGE}:latest" \
+            "${args[@]}"
+      - name: check the index
+        run: |
+          out=$(docker buildx imagetools inspect "${IMAGE}:${GITHUB_REF_NAME#v}")
+          echo "$out"
+          grep -q 'linux/amd64' <<< "$out"
+          grep -q 'linux/arm64' <<< "$out"

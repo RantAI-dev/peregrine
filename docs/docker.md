@@ -5,6 +5,14 @@ root user: the runtime stage is Debian 12's glibc from distroless, and the proce
 uid/gid 65532 (`nonroot`).
 
 ```sh
+docker run --rm -p 8201:8201 -v /path/to/models:/models:ro ghcr.io/rantai-dev/peregrine:latest
+```
+
+Every release publishes the image for `linux/amd64` and `linux/arm64` under its version
+(`ghcr.io/rantai-dev/peregrine:X.Y.Z`, `:X.Y`) and `latest`; pin a version in production. To build
+it yourself instead:
+
+```sh
 docker build -t peregrine .
 docker run --rm -p 8201:8201 -v /path/to/models:/models:ro peregrine
 curl -s localhost:8201/health
@@ -81,7 +89,9 @@ docker buildx build --platform linux/amd64,linux/arm64 -t peregrine .
 ```
 
 CI builds the image for `linux/amd64` on every change (build only; nothing is pushed), so the
-`Dockerfile` is exercised even though the benchmarks run on other hosts.
+`Dockerfile` is exercised even though the benchmarks run on other hosts. A change to the
+`Dockerfile` also builds and runs it on a native `linux/arm64` runner, and a release tag publishes
+both (`.github/workflows/image.yml`).
 
 ## Checking the container
 
