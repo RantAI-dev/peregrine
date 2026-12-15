@@ -1,5 +1,11 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/img/logo-light.png">
+  <img alt="Peregrine" src="docs/img/logo-light.png" width="160">
+</picture>
+
 # Peregrine
 
 **A CPU inference engine for language models, built to be the fastest on the hardware people already have.**
